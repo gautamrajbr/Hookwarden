@@ -417,9 +417,12 @@ async function persist(
     );
   }
   for (const key of r.resolved) {
+    // Closed as "remediated" when a remediation was sent for it, otherwise it fixed itself.
     await client.query(
-      `update violations set closed_at = $3, close_reason = 'auto_resolved', closed_by = 'engine'
-       where instance_id = $1 and step_key = $2 and closed_at is null`,
+      `update violations v set closed_at = $3, closed_by = 'engine',
+         close_reason = case when exists (select 1 from remediations x where x.violation_id = v.id
+                                          and x.state in ('sent','delivered')) then 'remediated' else 'auto_resolved' end
+       where v.instance_id = $1 and v.step_key = $2 and v.closed_at is null`,
       [instanceId, key, now],
     );
   }

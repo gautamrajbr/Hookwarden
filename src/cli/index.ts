@@ -27,6 +27,14 @@ import { ackViolation, listViolations } from '../flows/ops.ts';
 import { ProbeRunner } from '../flows/probes.ts';
 import { activateFlow, createFlowVersion, listFlows } from '../flows/repo.ts';
 import { parseFlowYaml, validateFlow, FlowValidationError } from '../flows/schema.ts';
+import { createChannel, deleteChannel, listChannels, SEVERITIES } from '../alerts/channels.ts';
+import { listAlerts, reconcileAlerts, sendTestAlert } from '../alerts/reconcile.ts';
+import {
+  approveRemediation,
+  listRemediations,
+  proposeRemediation,
+  rejectRemediation,
+} from '../remediation/ops.ts';
 import { providerNames } from '../ingest/providers/index.ts';
 import { audit } from '../ops/audit.ts';
 import { createLogger } from '../observability/logger.ts';
@@ -680,6 +688,159 @@ violations
     await withPool(async (pool) => {
       await ackViolation(pool, id, CLI_ACTOR, opts.note);
       console.log('acknowledged');
+    });
+  });
+
+const alerts = program.command('alerts').description('alerts and alert channels');
+
+alerts
+  .command('list')
+  .option('--resolved', 'show recently resolved alerts')
+  .action(async (opts: { resolved?: boolean }) => {
+    await withPool(async (pool) => {
+      const items = await listAlerts(pool, { open: !opts.resolved, limit: 100 });
+      for (const a of items) {
+        console.log(
+          `${a.openedAt.toISOString()}  ${a.severity.padEnd(8)}  ${a.title}${a.resolvedAt ? '  [resolved]' : ''}`,
+        );
+      }
+      if (items.length === 0) console.log(opts.resolved ? 'no resolved alerts' : 'no open alerts');
+    });
+  });
+
+alerts
+  .command('reconcile')
+  .description('evaluate alert conditions now (normally every 30 s by the scheduler)')
+  .action(async () => {
+    await withPool(async (pool, config) => {
+      const r = await reconcileAlerts({
+        pool,
+        logger: createLogger(config.LOG_LEVEL),
+        repeatMs: config.ALERT_REPEAT_HOURS * 3_600_000,
+        publicUrl: config.PUBLIC_URL,
+      });
+      console.log(
+        `fired ${r.fired}, reminded ${r.reminded}, resolved ${r.resolved}, messages queued ${r.messages}`,
+      );
+    });
+  });
+
+const channel = alerts.command('channel').description('where alerts go');
+
+channel
+  .command('add')
+  .requiredOption('--name <name>')
+  .addOption(new Option('--kind <kind>').choices(['slack', 'webhook']).makeOptionMandatory())
+  .requiredOption('--url-env <VAR>', 'env var holding the URL (Slack webhook URLs are secrets)')
+  .addOption(new Option('--min-severity <s>').choices([...SEVERITIES]).default('warning'))
+  .option('--allow-private-network', 'allow private/loopback URLs (local testing)')
+  .action(
+    async (opts: {
+      name: string;
+      kind: 'slack' | 'webhook';
+      urlEnv: string;
+      minSeverity: (typeof SEVERITIES)[number];
+      allowPrivateNetwork?: boolean;
+    }) => {
+      const url = readSecret({ secretEnv: opts.urlEnv });
+      if (!url) throw new Error('--url-env is required');
+      await withPool(async (pool, config) => {
+        const r = await createChannel(
+          pool,
+          secretBox(config),
+          {
+            name: opts.name,
+            kind: opts.kind,
+            url,
+            minSeverity: opts.minSeverity,
+            allowPrivateNetwork: opts.allowPrivateNetwork ?? false,
+          },
+          { allowHttp: config.ALLOW_HTTP_DESTINATIONS },
+        );
+        await audit(pool, CLI_ACTOR, 'alert_channel.create', {
+          type: 'alert_channel',
+          id: r.channel.id,
+        });
+        console.log(`channel ${r.channel.name} (${r.channel.id})`);
+        if (opts.kind === 'webhook') {
+          console.log(`signing secret (shown once, Standard Webhooks): ${r.signingSecret}`);
+        }
+      });
+    },
+  );
+
+channel.command('list').action(async () => {
+  await withPool(async (pool) => {
+    for (const c of await listChannels(pool)) {
+      console.log(
+        `${c.id}  ${c.name}  ${c.kind}  >=${c.minSeverity}  ${c.enabled ? 'enabled' : 'disabled'}`,
+      );
+    }
+  });
+});
+
+channel.command('test <id>').action(async (id: string) => {
+  await withPool(async (pool, config) => {
+    const r = await sendTestAlert({ pool, logger: createLogger(config.LOG_LEVEL) }, id);
+    console.log(`test alert queued: job ${r.jobId} (a running worker delivers it)`);
+  });
+});
+
+channel.command('remove <id>').action(async (id: string) => {
+  await withPool(async (pool) => {
+    if (!(await deleteChannel(pool, id))) throw new Error('channel not found');
+    await audit(pool, CLI_ACTOR, 'alert_channel.delete', { type: 'alert_channel', id });
+    console.log('removed');
+  });
+});
+
+const remediation = program
+  .command('remediation')
+  .description('ask the host app to fix a violation');
+
+remediation
+  .command('list')
+  .option('--state <s>')
+  .action(async (opts: { state?: string }) => {
+    await withPool(async (pool) => {
+      for (const r of await listRemediations(pool, { state: opts.state, limit: 100 })) {
+        console.log(
+          `${r.id}  ${r.flow}  ${r.anchorKey}  ${r.stepKey}  ${r.action}  ${r.state}  proposed by ${r.proposedBy}${r.approvedBy ? `, approved by ${r.approvedBy}` : ''}`,
+        );
+      }
+    });
+  });
+
+remediation
+  .command('propose <violationId> <action>')
+  .option('--note <text>')
+  .action(async (violationId: string, action: string, opts: { note?: string }) => {
+    await withPool(async (pool) => {
+      const r = await proposeRemediation(pool, violationId, action, CLI_ACTOR, opts.note);
+      console.log(`proposed ${r.id}; an admin (someone else) approves it`);
+    });
+  });
+
+remediation.command('approve <id>').action(async (id: string) => {
+  await withPool(async (pool, config) => {
+    const r = await approveRemediation(pool, secretBox(config), id, CLI_ACTOR, {
+      twoPersonRule: config.REQUIRE_TWO_PERSON_APPROVAL,
+      env: process.env,
+      allowHttp: config.ALLOW_HTTP_DESTINATIONS,
+      allowPrivate: config.ALLOW_PRIVATE_PROBES,
+      redactKeys: parseRedactKeys(config.REDACT_KEYS),
+    });
+    console.log(`approved; remediation webhook queued as job ${r.jobId}`);
+  });
+});
+
+remediation
+  .command('reject <id>')
+  .option('--note <text>')
+  .action(async (id: string, opts: { note?: string }) => {
+    await withPool(async (pool) => {
+      await rejectRemediation(pool, id, CLI_ACTOR, opts.note);
+      console.log('rejected');
     });
   });
 

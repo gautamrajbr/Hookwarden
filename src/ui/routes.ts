@@ -16,7 +16,17 @@ import {
 import { getStats } from '../ops/stats.ts';
 import { connectionHealth, ignoreGap, listGaps, recoverGap } from '../gaps/ops.ts';
 import { ackViolation, getInstance, listInstances, listViolations } from '../flows/ops.ts';
-import { listFlows } from '../flows/repo.ts';
+import { listFlows, loadFlowDef } from '../flows/repo.ts';
+import {
+  approveRemediation,
+  listRemediations,
+  proposeRemediation,
+  rejectRemediation,
+  type RemediationPolicy,
+} from '../remediation/ops.ts';
+import { listAlerts } from '../alerts/reconcile.ts';
+import { listChannels } from '../alerts/channels.ts';
+import type { SecretBox } from '../crypto/secretbox.ts';
 import {
   authenticate,
   CSRF_COOKIE,
@@ -37,6 +47,8 @@ export interface UiDeps {
   allowPrivateReplay: boolean;
   allowHttp: boolean;
   redactKeys: readonly string[];
+  box: SecretBox;
+  remediation?: RemediationPolicy;
 }
 
 const CSS = readFileSync(new URL('./static/app.css', import.meta.url), 'utf8');
@@ -798,6 +810,102 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
         if (!uuidRe.test(id)) throw new OpsError(400, 'bad_request', 'invalid id');
         const i = await getInstance(d.pool, id);
         const canAck = roleAllows(actor.role, 'operator');
+        const isAdmin = roleAllows(actor.role, 'admin');
+        const flowDef = await loadFlowDef(d.pool, i.flowId);
+        const rems = (
+          await Promise.all(
+            i.violations.map((v) => listRemediations(d.pool, { violationId: v.id, limit: 20 })),
+          )
+        ).flat();
+        const proposable = i.violations
+          .filter((v) => !v.closedAt)
+          .flatMap((v) =>
+            (flowDef.steps.find((s) => s.key === v.stepKey)?.remediations ?? []).map((r) => ({
+              v,
+              r,
+            })),
+          );
+        const remediationSection = html`<h2>Remediations</h2>
+          ${
+            canAck && proposable.length > 0 && flowDef.remediationTarget
+              ? html`<div class="row">
+                  ${proposable.map(
+                    ({ v, r }) =>
+                      html`<form
+                        method="post"
+                        action="/ui/violations/${v.id}/remediations"
+                        class="inline"
+                      >
+                        <input type="hidden" name="_csrf" value="${csrf}" />
+                        <input type="hidden" name="action" value="${r.action}" />
+                        <button type="submit" title="${r.description ?? ''}">
+                          Propose ${r.action} (${v.stepKey})
+                        </button>
+                      </form>`,
+                  )}
+                </div>`
+              : ''
+          }
+          <table>
+            <tr>
+              <th>Proposed</th>
+              <th>Action</th>
+              <th>Step</th>
+              <th>State</th>
+              <th>By</th>
+              <th></th>
+            </tr>
+            ${rems.map(
+              (r) =>
+                html`<tr>
+                  <td>${timeAgo(r.createdAt)}</td>
+                  <td class="mono">${r.action}</td>
+                  <td>${r.stepKey}</td>
+                  <td>
+                    ${pill(r.state)}${r.jobId ? html` <span class="muted">delivery ${r.jobState ?? ''}</span>` : ''}
+                  </td>
+                  <td class="muted">
+                    ${r.proposedBy}${r.approvedBy ? ` → ${r.approvedBy}` : ''}${r.rejectedBy ? ` ✗ ${r.rejectedBy}` : ''}
+                  </td>
+                  <td>
+                    ${
+                      isAdmin && r.state === 'proposed'
+                        ? html`<form
+                              method="post"
+                              action="/ui/remediations/${r.id}/approve"
+                              class="inline"
+                            >
+                              <input type="hidden" name="_csrf" value="${csrf}" /><button
+                                class="primary"
+                                type="submit"
+                              >
+                                Approve &amp; send
+                              </button>
+                            </form>
+                            <form
+                              method="post"
+                              action="/ui/remediations/${r.id}/reject"
+                              class="inline"
+                            >
+                              <input type="hidden" name="_csrf" value="${csrf}" /><button
+                                type="submit"
+                              >
+                                Reject
+                              </button>
+                            </form>`
+                        : ''
+                    }
+                  </td>
+                </tr>`,
+            )}
+            ${
+              rems.length === 0
+                ? html`<tr>
+                    <td colspan="6" class="muted">None.</td>
+                  </tr>`
+                : ''
+            }
+          </table>`;
         return page(
           `${i.flow} · ${i.anchorKey}`,
           { actor, csrf, nav: 'flows' },
@@ -854,6 +962,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
                   : ''
               }
             </table>
+            ${remediationSection}
             <h2>Evidence</h2>
             <table>
               <tr>
@@ -961,6 +1070,147 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
         await ackViolation(d.pool, id, actor);
         await reply.redirect(`/ui/violations?msg=${encodeURIComponent('Violation acknowledged.')}`);
         return undefined;
+      }),
+    );
+
+    const remediationPolicy: RemediationPolicy = d.remediation ?? {
+      twoPersonRule: true,
+      env: process.env,
+      allowHttp: d.allowHttp,
+      allowPrivate: false,
+    };
+    const backTo = async (instanceOf: string): Promise<string> => {
+      const { rows } = await d.pool.query<{ instance_id: string }>(
+        'select v.instance_id from violations v where v.id = $1 union all select v.instance_id from remediations r join violations v on v.id = r.violation_id where r.id = $1 limit 1',
+        [instanceOf],
+      );
+      return rows[0] ? `/ui/instances/${rows[0].instance_id}` : '/ui/violations';
+    };
+    ui.post(
+      '/ui/violations/:id/remediations',
+      guard('operator', async (req, reply, actor) => {
+        const { id } = req.params as { id: string };
+        if (!uuidRe.test(id)) throw new OpsError(400, 'bad_request', 'invalid id');
+        const body = req.body as { action?: string };
+        await proposeRemediation(d.pool, id, body.action ?? '', actor);
+        await reply.redirect(await backTo(id));
+        return undefined;
+      }),
+    );
+    ui.post(
+      '/ui/remediations/:id/approve',
+      guard('admin', async (req, reply, actor) => {
+        const { id } = req.params as { id: string };
+        if (!uuidRe.test(id)) throw new OpsError(400, 'bad_request', 'invalid id');
+        await approveRemediation(d.pool, d.box, id, actor, remediationPolicy);
+        await reply.redirect(await backTo(id));
+        return undefined;
+      }),
+    );
+    ui.post(
+      '/ui/remediations/:id/reject',
+      guard('admin', async (req, reply, actor) => {
+        const { id } = req.params as { id: string };
+        if (!uuidRe.test(id)) throw new OpsError(400, 'bad_request', 'invalid id');
+        await rejectRemediation(d.pool, id, actor);
+        await reply.redirect(await backTo(id));
+        return undefined;
+      }),
+    );
+
+    ui.get(
+      '/ui/alerts',
+      guard('viewer', async (_req, _reply, actor, csrf) => {
+        const [open, recent] = await Promise.all([
+          listAlerts(d.pool, { open: true, limit: 100 }),
+          listAlerts(d.pool, { open: false, limit: 30 }),
+        ]);
+        const channels = roleAllows(actor.role, 'admin') ? await listChannels(d.pool) : [];
+        const rows = (items: typeof open): Safe =>
+          html`${items.map(
+            (a) =>
+              html`<tr>
+                <td>${timeAgo(a.openedAt)}</td>
+                <td>${pill(a.severity)}</td>
+                <td>
+                  ${a.link ? html`<a href="${a.link}">${a.title}</a>` : a.title}
+                  <div class="muted">${a.detail}</div>
+                </td>
+                <td>
+                  ${a.resolvedAt ? html`resolved ${timeAgo(a.resolvedAt)}` : html`sent ${a.sentCount}×`}
+                </td>
+              </tr>`,
+          )}${
+            items.length === 0
+              ? html`<tr>
+                  <td colspan="4" class="muted">None.</td>
+                </tr>`
+              : ''
+          }`;
+        return page(
+          'Alerts',
+          { actor, csrf, nav: 'alerts' },
+          html`<h1>Alerts</h1>
+            <p class="muted">
+              Alerts are reconciled every 30 s from open violations, missing webhooks, disabled
+              provider webhooks, DLQ entries and unhealthy probes: one message when a condition
+              starts, reminders while it lasts, one when it clears.
+            </p>
+            <h2>Open</h2>
+            <table>
+              <tr>
+                <th>Since</th>
+                <th>Severity</th>
+                <th>Alert</th>
+                <th>Status</th>
+              </tr>
+              ${rows(open)}
+            </table>
+            <h2>Recently resolved</h2>
+            <table>
+              <tr>
+                <th>Opened</th>
+                <th>Severity</th>
+                <th>Alert</th>
+                <th>Status</th>
+              </tr>
+              ${rows(recent)}
+            </table>
+            ${
+              roleAllows(actor.role, 'admin')
+                ? html`<h2>Channels</h2>
+                    <table>
+                      <tr>
+                        <th>Name</th>
+                        <th>Kind</th>
+                        <th>URL</th>
+                        <th>Min severity</th>
+                        <th>Enabled</th>
+                      </tr>
+                      ${channels.map(
+                        (c) =>
+                          html`<tr>
+                            <td>${c.name}</td>
+                            <td>${c.kind}</td>
+                            <td class="mono">${c.url}</td>
+                            <td>${c.minSeverity}</td>
+                            <td>${c.enabled ? 'yes' : 'no'}</td>
+                          </tr>`,
+                      )}
+                      ${
+                        channels.length === 0
+                          ? html`<tr>
+                              <td colspan="5" class="muted">
+                                No channels. Add one with
+                                <span class="mono">hookwarden alerts channel add</span>.
+                              </td>
+                            </tr>`
+                          : ''
+                      }
+                    </table>`
+                : ''
+            }`,
+        );
       }),
     );
 
@@ -1125,7 +1375,7 @@ function page(
             ? html`<header>
                 <div class="brand">Hookwarden<small>invariants as code</small></div>
                 <nav>
-                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/gaps', 'gaps', 'Gaps')}${link('/ui/flows', 'flows', 'Flows')}${link('/ui/violations', 'violations', 'Violations')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
+                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/gaps', 'gaps', 'Gaps')}${link('/ui/flows', 'flows', 'Flows')}${link('/ui/violations', 'violations', 'Violations')}${link('/ui/alerts', 'alerts', 'Alerts')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
                 </nav>
                 <span class="muted">${ctx.actor.name} · ${ctx.actor.role}</span>
                 <form method="post" action="/ui/logout">

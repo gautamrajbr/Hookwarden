@@ -1035,7 +1035,7 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - [x] mock-psp (API subset + webhook sender + chaos knobs; counts non-GET calls to prove read-only)
 - [x] API + UI page for gaps; CLI (`psp add/list/set/sweep`, `gaps list/recover/ignore`)
 - [x] Tests: sweep correctness, idempotent re-sweep, late capture, throttle, request cap, pagination, E5, E9
-- **Done when:** disabling webhooks in mock-psp produces findings + recovered deliveries + alert. (Alert delivery lands with M6.)
+- **Done when:** disabling webhooks in mock-psp produces findings + recovered deliveries + alert. (Alert via M6 reconciler: `webhooks_likely_disabled`.)
 
 ### M5 — Workflow reconciler (invariant engine)
 - [x] Flow YAML schema (zod), template safety, DAG validation, versioning, dry-run
@@ -1052,11 +1052,14 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** sandbox shows violations only for injected faults, none for normal lag. (Integration test proves it for 5 scripted orders; the sandbox demo lands in M8.)
 
 ### M6 — Remediation & alerts
-- [ ] Remediation propose/approve/reject, two-person rule, idempotency key
-- [ ] Outbound remediation via delivery engine; violation closes `remediated`
-- [ ] Alert channels (Slack, webhook, SMTP), dedupe + reminders + resolve notices
-- [ ] Tests: E6 full loop, alert dedupe
-- **Done when:** E6 passes end-to-end.
+- [x] Remediation propose/approve/reject, two-person rule, idempotency key (= remediation id)
+- [x] Outbound remediation via delivery engine (signed with the flow's `secretEnv`); violation closes `remediated`
+- [x] Alert channels (Slack, signed webhook), reconciled alerts: fire once, reminders, resolve notices
+- [ ] SMTP email channel → deferred (use a webhook→email relay meanwhile); documented in README
+- [x] Alert conditions: violations, gaps, webhooks_likely_disabled, DLQ entries, unhealthy probes
+- [x] System endpoint for internal messages (never ingests, never listed/editable)
+- [x] Tests: E6 full loop, alert dedupe/reminder/resolve, two-person rule, signatures verified with the inbound verifier
+- **Done when:** E6 passes end-to-end. ✔ (`test/integration/remediation.test.ts`)
 
 ### M7 — Observability
 - [ ] Prometheus metrics §12, separate metrics port option

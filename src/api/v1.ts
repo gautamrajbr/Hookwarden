@@ -46,6 +46,21 @@ import {
 } from '../flows/repo.ts';
 import { parseFlowYaml, validateFlow } from '../flows/schema.ts';
 import { audit, listAudit } from '../ops/audit.ts';
+import {
+  createChannel,
+  createChannelInput,
+  deleteChannel,
+  listChannels,
+  setChannelEnabled,
+} from '../alerts/channels.ts';
+import { listAlerts, sendTestAlert } from '../alerts/reconcile.ts';
+import {
+  approveRemediation,
+  listRemediations,
+  proposeRemediation,
+  rejectRemediation,
+  type RemediationPolicy,
+} from '../remediation/ops.ts';
 import { notFound } from '../ops/errors.ts';
 import { getEvent, jobsForEvent, listEvents, replayEvent } from '../ops/events.ts';
 import { bulkRetryDead, cancelJob, listAttempts, listJobs, retryDeadJob } from '../ops/jobs.ts';
@@ -64,6 +79,8 @@ export interface ApiDeps {
   logger: Logger;
   /** Probe runner for dry runs (omitted → dry runs are skipped). */
   engine?: EngineDeps;
+  /** Defaults: two-person rule on, secrets from process.env, no private targets. */
+  remediation?: RemediationPolicy;
 }
 
 const flowBody = z
@@ -94,6 +111,12 @@ const cursor = z.uuid().optional();
 
 export function apiRoutes(d: ApiDeps) {
   const { pool, box } = d;
+  const remediationPolicy: RemediationPolicy = d.remediation ?? {
+    twoPersonRule: true,
+    env: process.env,
+    allowHttp: d.allowHttp,
+    allowPrivate: false,
+  };
   return [
     route({
       method: 'GET',
@@ -648,6 +671,144 @@ export function apiRoutes(d: ApiDeps) {
       status: 201,
       body: checkpointInput,
       handler: ({ body }) => recordCheckpoint(pool, body),
+    }),
+
+    // ── Remediations ──
+    route({
+      method: 'POST',
+      url: '/violations/:id/remediations',
+      role: 'operator',
+      tag: 'remediation',
+      summary: 'Propose one of the remediations the flow declares for this step',
+      status: 201,
+      params: idParam,
+      body: z.object({ action: z.string().min(1).max(64), note: z.string().max(1000).optional() }),
+      handler: ({ params, body, actor }) =>
+        proposeRemediation(pool, params.id, body.action, actor, body.note),
+    }),
+    route({
+      method: 'GET',
+      url: '/remediations',
+      role: 'viewer',
+      tag: 'remediation',
+      summary: 'Remediations (newest first) with delivery state',
+      query: z.object({
+        state: z
+          .enum(['proposed', 'approved', 'sent', 'delivered', 'failed', 'rejected'])
+          .optional(),
+        violationId: z.uuid().optional(),
+        limit,
+      }),
+      handler: async ({ query }) => ({ items: await listRemediations(pool, query) }),
+    }),
+    route({
+      method: 'POST',
+      url: '/remediations/:id/approve',
+      role: 'admin',
+      tag: 'remediation',
+      summary:
+        'Approve: sends a signed webhook (idempotency-key = remediation id) to the flow target',
+      status: 202,
+      params: idParam,
+      handler: ({ params, actor }) =>
+        approveRemediation(pool, box, params.id, actor, remediationPolicy),
+    }),
+    route({
+      method: 'POST',
+      url: '/remediations/:id/reject',
+      role: 'admin',
+      tag: 'remediation',
+      summary: 'Reject a proposed remediation',
+      params: idParam,
+      body: z.object({ note: z.string().max(1000).optional() }),
+      handler: async ({ params, body, actor }) => {
+        await rejectRemediation(pool, params.id, actor, body.note);
+        return { status: 'rejected' };
+      },
+    }),
+
+    // ── Alerts ──
+    route({
+      method: 'GET',
+      url: '/alerts',
+      role: 'viewer',
+      tag: 'alerts',
+      summary: 'Alerts (open or recent)',
+      query: z.object({ open: z.stringbool().optional(), limit }),
+      handler: async ({ query }) => ({ items: await listAlerts(pool, query) }),
+    }),
+    route({
+      method: 'GET',
+      url: '/alert-channels',
+      role: 'admin',
+      tag: 'alerts',
+      summary: 'Alert channels',
+      handler: async () => ({ items: await listChannels(pool) }),
+    }),
+    route({
+      method: 'POST',
+      url: '/alert-channels',
+      role: 'admin',
+      tag: 'alerts',
+      summary:
+        'Add a Slack (incoming webhook) or signed webhook channel; signing secret shown once',
+      status: 201,
+      body: createChannelInput,
+      handler: async ({ body, actor }) => {
+        const r = await createChannel(pool, box, body, { allowHttp: d.allowHttp });
+        await audit(
+          pool,
+          actor,
+          'alert_channel.create',
+          { type: 'alert_channel', id: r.channel.id },
+          { name: body.name, kind: body.kind },
+        );
+        return r;
+      },
+    }),
+    route({
+      method: 'PATCH',
+      url: '/alert-channels/:id',
+      role: 'admin',
+      tag: 'alerts',
+      summary: 'Enable or disable a channel',
+      params: idParam,
+      body: z.object({ enabled: z.boolean() }),
+      handler: async ({ params, body, actor }) => {
+        if (!(await setChannelEnabled(pool, params.id, body.enabled)))
+          throw notFound('alert channel');
+        await audit(
+          pool,
+          actor,
+          'alert_channel.update',
+          { type: 'alert_channel', id: params.id },
+          body,
+        );
+        return { enabled: body.enabled };
+      },
+    }),
+    route({
+      method: 'DELETE',
+      url: '/alert-channels/:id',
+      role: 'admin',
+      tag: 'alerts',
+      summary: 'Delete a channel',
+      params: idParam,
+      handler: async ({ params, actor }) => {
+        if (!(await deleteChannel(pool, params.id))) throw notFound('alert channel');
+        await audit(pool, actor, 'alert_channel.delete', { type: 'alert_channel', id: params.id });
+        return undefined;
+      },
+    }),
+    route({
+      method: 'POST',
+      url: '/alert-channels/:id/test',
+      role: 'admin',
+      tag: 'alerts',
+      summary: 'Send a test alert to a channel',
+      status: 202,
+      params: idParam,
+      handler: ({ params }) => sendTestAlert({ pool, logger: d.logger }, params.id),
     }),
 
     // ── Tokens & audit ──

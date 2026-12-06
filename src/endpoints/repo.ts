@@ -1,3 +1,4 @@
+import { SYSTEM_ENDPOINT_ID } from '../delivery/internal.ts';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import type { SecretBox } from '../crypto/secretbox.ts';
@@ -114,10 +115,10 @@ export async function setEndpointStatus(
   id: string,
   status: EndpointStatus,
 ): Promise<void> {
-  await db.query('update endpoints set status = $2, updated_at = now() where id = $1', [
-    id,
-    status,
-  ]);
+  await db.query(
+    `update endpoints set status = $2, updated_at = now() where id = $1 and id <> '${SYSTEM_ENDPOINT_ID}'`,
+    [id, status],
+  );
 }
 
 /**
@@ -132,7 +133,8 @@ export async function rotateEndpointSecret(
 ): Promise<void> {
   const sealed = box.seal(newSecret, secretAad(id));
   const { rowCount } = await db.query(
-    `update endpoints set secrets_enc = array[$2::bytea] || secrets_enc[1:1], updated_at = now() where id = $1`,
+    `update endpoints set secrets_enc = array[$2::bytea] || secrets_enc[1:1], updated_at = now()
+     where id = $1 and id <> '${SYSTEM_ENDPOINT_ID}'`,
     [id, sealed],
   );
   if (rowCount === 0) throw new EndpointValidationError('endpoint not found');
@@ -267,7 +269,8 @@ export interface EndpointInfo extends Endpoint {
 
 export async function listEndpoints(db: Queryable): Promise<EndpointInfo[]> {
   const eps = await db.query<EndpointRow & { created_at: Date }>(
-    'select * from endpoints order by slug',
+    // The system endpoint (alerts, remediations) is internal: never listed or editable.
+    `select * from endpoints where id <> '${SYSTEM_ENDPOINT_ID}' order by slug`,
   );
   const dests = await listDestinations(db);
   return eps.rows.map((r) => ({
@@ -352,7 +355,8 @@ export async function updateEndpoint(
   const v = updateEndpointInput.parse(input);
   const { rowCount } = await db.query(
     `update endpoints set name = coalesce($2, name), status = coalesce($3, status),
-       max_body_bytes = coalesce($4, max_body_bytes), updated_at = now() where id = $1`,
+       max_body_bytes = coalesce($4, max_body_bytes), updated_at = now()
+     where id = $1 and id <> '${SYSTEM_ENDPOINT_ID}'`,
     [id, v.name ?? null, v.status ?? null, v.maxBodyBytes ?? null],
   );
   return (rowCount ?? 0) > 0;

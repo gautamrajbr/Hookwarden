@@ -46,6 +46,12 @@ const envSchema = z.object({
   ALLOW_UNSIGNED_ENDPOINTS: bool.default(false),
   /** Let flow http probes reach private/loopback addresses (local sandboxes only). */
   ALLOW_PRIVATE_PROBES: bool.default(false),
+  /** Remediations need approval by someone other than the proposer. */
+  REQUIRE_TWO_PERSON_APPROVAL: bool.default(true),
+  /** Reminder interval for alerts that stay open. */
+  ALERT_REPEAT_HOURS: z.coerce.number().min(0.25).max(168).default(6),
+  /** Base URL of the UI, used for links in alerts (e.g. https://hookwarden.example.com). */
+  PUBLIC_URL: z.url().optional(),
 });
 
 export type Config = z.infer<typeof envSchema>;
