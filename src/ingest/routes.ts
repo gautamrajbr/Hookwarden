@@ -1,3 +1,4 @@
+import { SYSTEM_ENDPOINT_SLUG } from '../delivery/internal.ts';
 import rateLimit from '@fastify/rate-limit';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { Transform } from 'node:stream';
@@ -146,7 +147,11 @@ export async function registerIngestRoutes(app: FastifyInstance, deps: IngestDep
       if (!SLUG_RE.test(slug)) throw new HttpError(404, 'unknown_endpoint', 'unknown endpoint');
       let ep: EndpointWithSecrets | null;
       try {
-        ep = await cache.get(slug, () => findEndpointBySlug(deps.pool, deps.box, slug));
+        // The system endpoint only carries internal messages; it never accepts ingest.
+        ep =
+          slug === SYSTEM_ENDPOINT_SLUG
+            ? null
+            : await cache.get(slug, () => findEndpointBySlug(deps.pool, deps.box, slug));
       } catch (err) {
         req.log.error({ err }, 'endpoint lookup failed');
         throw new HttpError(503, 'unavailable', 'endpoint lookup failed');

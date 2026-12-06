@@ -7,6 +7,7 @@ import { conflict, notFound } from '../ops/errors.ts';
 
 export interface InstanceItem {
   id: string;
+  flowId: string;
   flow: string;
   version: number;
   anchorKey: string;
@@ -33,6 +34,7 @@ export async function listInstances(
 ): Promise<{ items: InstanceItem[]; nextCursor: string | null }> {
   const { rows } = await db.query<{
     id: string;
+    flow_id: string;
     name: string;
     version: number;
     anchor_key: string;
@@ -45,7 +47,7 @@ export async function listInstances(
     done: number;
     total: number;
   }>(
-    `select i.id, f.name, f.version, i.anchor_key, i.state, i.has_violation, i.started_at, i.next_check_at,
+    `select i.id, i.flow_id, f.name, f.version, i.anchor_key, i.state, i.has_violation, i.started_at, i.next_check_at,
             i.completed_at, i.closes_at,
             (select count(*)::int from step_states s where s.instance_id = i.id
                and s.status in ('ok','auto_resolved','acknowledged')) as done,
@@ -68,6 +70,7 @@ export async function listInstances(
   return {
     items: page.map((r) => ({
       id: r.id,
+      flowId: r.flow_id,
       flow: r.name,
       version: r.version,
       anchorKey: r.anchor_key,

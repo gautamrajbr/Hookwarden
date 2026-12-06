@@ -8,6 +8,7 @@ import { DeliveryWorker } from './delivery/worker.ts';
 import { gapSweepTask } from './gaps/ops.ts';
 import { FlowChecker, flowDiscoverTask, type EngineDeps } from './flows/engine.ts';
 import { ProbeRunner } from './flows/probes.ts';
+import { alertsTask } from './alerts/reconcile.ts';
 import { Scheduler } from './scheduler/runner.ts';
 import { createLogger } from './observability/logger.ts';
 
@@ -97,6 +98,12 @@ async function main(): Promise<void> {
           tasks: [
             gapSweepTask({ pool, box, logger: logger.child({ component: 'gaps' }) }),
             flowDiscoverTask(engine),
+            alertsTask({
+              pool,
+              logger: logger.child({ component: 'alerts' }),
+              repeatMs: config.ALERT_REPEAT_HOURS * 3_600_000,
+              publicUrl: config.PUBLIC_URL,
+            }),
           ],
         })
       : null;
@@ -121,6 +128,13 @@ async function main(): Promise<void> {
         allowPrivateReplay: config.ALLOW_PRIVATE_REPLAY,
         redactKeys,
         ...(engine && { engine }),
+        remediation: {
+          twoPersonRule: config.REQUIRE_TWO_PERSON_APPROVAL,
+          env: process.env,
+          allowHttp: config.ALLOW_HTTP_DESTINATIONS,
+          allowPrivate: config.ALLOW_PRIVATE_PROBES,
+          redactKeys,
+        },
         secureCookies: !config.INSECURE_COOKIES,
       },
       ingest: {
