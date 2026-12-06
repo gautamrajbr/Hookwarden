@@ -6,3 +6,8 @@ coverage/
 .env.*
 !.env.example
 *.log
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example

@@ -64,6 +64,11 @@ export class SecretBox {
     this.keys = keys;
   }
 
+  /** Key id new seals use; values sealed under another id are due for rotation. */
+  get currentKeyId(): string {
+    return this.keys.currentKeyId;
+  }
+
   seal(plaintext: Buffer | string, aad: string): Buffer {
     const keyId = Buffer.from(this.keys.currentKeyId, 'utf8');
     if (keyId.length > 255) throw new SecretBoxError('key id too long');

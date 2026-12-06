@@ -10,7 +10,9 @@ import {
   type TokenRole,
 } from '../auth/tokens.ts';
 import { loadConfig, type Config } from '../config/index.ts';
-import { LocalKeyProvider, SecretBox } from '../crypto/secretbox.ts';
+import { createKmsClient } from '../crypto/oci-vault.ts';
+import { createSecretBox, rotateSecrets } from '../crypto/keys.ts';
+import type { SecretBox } from '../crypto/secretbox.ts';
 import { migrate } from '../db/migrate.ts';
 import { createPool, type Pool } from '../db/pool.ts';
 import {
@@ -64,14 +66,8 @@ async function withPool<T>(fn: (pool: Pool, config: Config) => Promise<T>): Prom
   }
 }
 
-function secretBox(config: Config): SecretBox {
-  if (!config.HOOKWARDEN_MASTER_KEY) throw new Error('HOOKWARDEN_MASTER_KEY is required');
-  return new SecretBox(
-    LocalKeyProvider.fromBase64(
-      config.HOOKWARDEN_MASTER_KEY,
-      config.HOOKWARDEN_MASTER_KEY_PREVIOUS,
-    ),
-  );
+function secretBox(config: Config): Promise<SecretBox> {
+  return createSecretBox(config);
 }
 
 /** Secrets never come from argv (visible in process lists / shell history): env var or generated. */
@@ -143,7 +139,7 @@ endpoint
       await withPool(async (pool, config) => {
         const ep = await createEndpoint(
           pool,
-          secretBox(config),
+          await secretBox(config),
           {
             slug: opts.slug,
             name: opts.name ?? opts.slug,
@@ -174,7 +170,7 @@ endpoint
     const secret = readSecret(opts);
     if (!secret) throw new Error('use --secret-env or --generate-secret');
     await withPool(async (pool, config) => {
-      const box = secretBox(config);
+      const box = await secretBox(config);
       const ep = await findEndpointBySlug(pool, box, opts.slug);
       if (!ep) throw new Error(`endpoint ${opts.slug} not found`);
       await rotateEndpointSecret(pool, box, ep.id, secret);
@@ -209,7 +205,7 @@ program
       allowPrivateNetwork?: boolean;
     }) => {
       await withPool(async (pool, config) => {
-        const box = secretBox(config);
+        const box = await secretBox(config);
         const ep = await findEndpointBySlug(pool, box, opts.endpoint);
         if (!ep) throw new Error(`endpoint ${opts.endpoint} not found`);
         const { destination, outboundSecret } = await createDestination(
@@ -231,6 +227,54 @@ program
       });
     },
   );
+
+const keys = program.command('keys').description('master key management');
+
+keys
+  .command('generate')
+  .description(
+    'new master key: local → prints a random base64 key; oci-vault → asks KMS for a data key and prints only its wrapped form',
+  )
+  .action(async () => {
+    const config = loadConfig();
+    if (config.KEY_PROVIDER === 'oci-vault') {
+      if (!config.OCI_KMS_CRYPTO_ENDPOINT || !config.OCI_KMS_KEY_ID)
+        throw new Error('set OCI_KMS_CRYPTO_ENDPOINT and OCI_KMS_KEY_ID');
+      const kms = await createKmsClient({
+        cryptoEndpoint: config.OCI_KMS_CRYPTO_ENDPOINT,
+        auth: config.OCI_AUTH,
+        configFile: config.OCI_CONFIG_FILE,
+        profile: config.OCI_CONFIG_PROFILE,
+      });
+      const { ciphertext, plaintext } = await kms.generateDataKey(config.OCI_KMS_KEY_ID);
+      plaintext.fill(0); // only the wrapped form leaves this process
+      console.log(`HOOKWARDEN_WRAPPED_KEY=${ciphertext}`);
+      return;
+    }
+    console.log(`HOOKWARDEN_MASTER_KEY=${randomBytes(32).toString('base64')}`);
+  });
+
+keys
+  .command('rotate')
+  .description(
+    're-encrypt all stored secrets under the current key (old keys must be in *_PREVIOUS)',
+  )
+  .action(async () => {
+    await withPool(async (pool, config) => {
+      const box = await secretBox(config);
+      const report = await rotateSecrets(pool, box);
+      for (const r of report) console.log(`${r.column}: ${r.rotated} of ${r.total} re-encrypted`);
+      await audit(
+        pool,
+        CLI_ACTOR,
+        'keys.rotate',
+        { type: 'keys', id: box.currentKeyId },
+        {
+          report,
+        },
+      );
+    });
+  });
 
 const token = program.command('token').description('manage operator API tokens');
 
@@ -411,7 +455,7 @@ psp
       const keySecret = readSecret({ secretEnv: opts.keySecretEnv });
       if (!keySecret) throw new Error('--key-secret-env is required');
       await withPool(async (pool, config) => {
-        const box = secretBox(config);
+        const box = await secretBox(config);
         const ep = await findEndpointBySlug(pool, box, opts.endpoint);
         if (!ep) throw new Error(`endpoint ${opts.endpoint} not found`);
         const conn = await createPspConnection(
@@ -487,7 +531,7 @@ psp
     await withPool(async (pool, config) => {
       const results = await sweepAll({
         pool,
-        box: secretBox(config),
+        box: await secretBox(config),
         logger: createLogger(config.LOG_LEVEL),
       });
       for (const r of results) {
@@ -542,7 +586,7 @@ async function withProbes<T>(
 ): Promise<T> {
   const probes = new ProbeRunner({
     pool,
-    box: secretBox(config),
+    box: await secretBox(config),
     logger: createLogger(config.LOG_LEVEL),
     allowPrivate: config.ALLOW_PRIVATE_PROBES,
     allowHttp: config.ALLOW_HTTP_DESTINATIONS || config.ALLOW_PRIVATE_PROBES,
@@ -747,7 +791,7 @@ channel
       await withPool(async (pool, config) => {
         const r = await createChannel(
           pool,
-          secretBox(config),
+          await secretBox(config),
           {
             name: opts.name,
             kind: opts.kind,
@@ -823,7 +867,7 @@ remediation
 
 remediation.command('approve <id>').action(async (id: string) => {
   await withPool(async (pool, config) => {
-    const r = await approveRemediation(pool, secretBox(config), id, CLI_ACTOR, {
+    const r = await approveRemediation(pool, await secretBox(config), id, CLI_ACTOR, {
       twoPersonRule: config.REQUIRE_TWO_PERSON_APPROVAL,
       env: process.env,
       allowHttp: config.ALLOW_HTTP_DESTINATIONS,

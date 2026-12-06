@@ -1,7 +1,7 @@
 import { buildServer } from './api/server.ts';
 import { ConfigError, loadConfig } from './config/index.ts';
 import { randomBytes } from 'node:crypto';
-import { LocalKeyProvider, SecretBox } from './crypto/secretbox.ts';
+import { createSecretBox } from './crypto/keys.ts';
 import { parseRedactKeys } from './ops/redact.ts';
 import { createPool } from './db/pool.ts';
 import { DeliveryWorker } from './delivery/worker.ts';
@@ -51,17 +51,10 @@ async function main(): Promise<void> {
   });
 
   const serveIngest = config.HOOKWARDEN_ROLE === 'api' || config.HOOKWARDEN_ROLE === 'all';
-  if (!config.HOOKWARDEN_MASTER_KEY) {
-    process.stderr.write('HOOKWARDEN_MASTER_KEY is required (32 bytes, base64)\n');
+  const box = await createSecretBox(config).catch((err: unknown) => {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(2);
-  }
-  const box = new SecretBox(
-    LocalKeyProvider.fromBase64(
-      config.HOOKWARDEN_MASTER_KEY,
-      config.HOOKWARDEN_MASTER_KEY_PREVIOUS,
-    ),
-  );
-
+  });
   if (serveIngest && !config.SESSION_SECRET) {
     logger.warn(
       'SESSION_SECRET not set: using a random key; UI sessions reset on restart and do not work across instances',

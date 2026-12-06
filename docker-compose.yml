@@ -1,0 +1,69 @@
+# Reference production layout on one host: Postgres, a one-shot migration, then the API,
+# two delivery workers and a scheduler, all from the same image.
+#   cp .env.example .env   # set HOOKWARDEN_MASTER_KEY, SESSION_SECRET, POSTGRES_PASSWORD, PUBLIC_URL
+#   docker compose up -d --build
+# Put TLS in front (load balancer or reverse proxy); the API listens on plain HTTP.
+name: hookwarden
+
+x-hookwarden: &hookwarden
+  image: ${HOOKWARDEN_IMAGE:-hookwarden:local}
+  build: .
+  env_file: .env
+  environment: &env
+    DATABASE_URL: postgres://hookwarden:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/hookwarden
+    METRICS_HOST: 0.0.0.0
+  restart: unless-stopped
+  read_only: true
+  security_opt: ['no-new-privileges:true']
+  cap_drop: [ALL]
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: hookwarden
+      POSTGRES_DB: hookwarden
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'hookwarden']
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  migrate:
+    <<: *hookwarden
+    command: ['dist/cli/index.js', 'migrate']
+    restart: 'no'
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *hookwarden
+    environment:
+      <<: *env
+      HOOKWARDEN_ROLE: api
+    ports:
+      - '8080:8080'
+
+  worker:
+    <<: *hookwarden
+    environment:
+      <<: *env
+      HOOKWARDEN_ROLE: worker
+    deploy:
+      replicas: 2
+
+  scheduler:
+    <<: *hookwarden
+    environment:
+      <<: *env
+      HOOKWARDEN_ROLE: scheduler
+
+volumes:
+  pgdata:

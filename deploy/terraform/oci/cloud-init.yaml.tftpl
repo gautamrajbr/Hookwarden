@@ -1,0 +1,76 @@
+#cloud-config
+# Hookwarden on one Ampere A1 VM: docker compose with a one-shot migration, then the app.
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+
+write_files:
+  - path: /opt/hookwarden/.env
+    permissions: '0600'
+    content: |
+%{ for k, v in env ~}
+      ${k}=${v}
+%{ endfor ~}
+%{ if self_hosted ~}
+      POSTGRES_PASSWORD=${db_password}
+%{ endif ~}
+  - path: /opt/hookwarden/compose.yml
+    permissions: '0644'
+    content: |
+      name: hookwarden
+      services:
+%{ if self_hosted ~}
+        postgres:
+          image: postgres:17
+          environment:
+            POSTGRES_USER: hookwarden
+            POSTGRES_DB: hookwarden
+            POSTGRES_PASSWORD: $${POSTGRES_PASSWORD}
+          volumes: ['/var/lib/hookwarden/pgdata:/var/lib/postgresql/data']
+          healthcheck: { test: ['CMD', 'pg_isready', '-U', 'hookwarden'], interval: 2s, retries: 60 }
+          restart: unless-stopped
+%{ endif ~}
+        migrate:
+          image: ${image}
+          env_file: .env
+          command: ['dist/cli/index.js', 'migrate']
+%{ if self_hosted ~}
+          depends_on: { postgres: { condition: service_healthy } }
+%{ endif ~}
+        app:
+          image: ${image}
+          env_file: .env
+          ports: ['8080:8080']
+          read_only: true
+          security_opt: ['no-new-privileges:true']
+          cap_drop: [ALL]
+          restart: unless-stopped
+          depends_on: { migrate: { condition: service_completed_successfully } }
+  - path: /etc/systemd/system/hookwarden.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Hookwarden (docker compose)
+      Requires=docker.service
+      After=docker.service network-online.target
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      WorkingDirectory=/opt/hookwarden
+      ExecStart=/usr/bin/docker compose -f compose.yml up -d
+      ExecStop=/usr/bin/docker compose -f compose.yml down
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+%{ if self_hosted ~}
+  # Wait for the block volume, format it once, mount it for the Postgres data directory.
+  - for i in $(seq 1 120); do [ -e /dev/oracleoci/oraclevdb ] && break; sleep 5; done
+  - blkid /dev/oracleoci/oraclevdb || mkfs.ext4 -L pgdata /dev/oracleoci/oraclevdb
+  - mkdir -p /var/lib/hookwarden/pgdata
+  - echo 'LABEL=pgdata /var/lib/hookwarden/pgdata ext4 defaults,_netdev,nofail 0 2' >> /etc/fstab
+  - mount -a
+%{ endif ~}
+  - systemctl enable --now docker
+  - systemctl enable --now hookwarden.service
