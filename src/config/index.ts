@@ -44,6 +44,8 @@ const envSchema = z.object({
   ALLOW_PRIVATE_REPLAY: bool.default(false),
   ALLOW_HTTP_DESTINATIONS: bool.default(false),
   ALLOW_UNSIGNED_ENDPOINTS: bool.default(false),
+  /** Let flow http probes reach private/loopback addresses (local sandboxes only). */
+  ALLOW_PRIVATE_PROBES: bool.default(false),
 });
 
 export type Config = z.infer<typeof envSchema>;

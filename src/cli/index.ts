@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command, Option } from 'commander';
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import {
   createToken,
   listTokens,
@@ -21,6 +22,11 @@ import {
 import { createPspConnection, updatePspConnection } from '../gaps/connections.ts';
 import { SUPPORTED_EVENT_TYPES } from '../gaps/expected.ts';
 import { connectionHealth, ignoreGap, listGaps, recoverGap, sweepAll } from '../gaps/ops.ts';
+import { discoverAll, dryRun, type DryRunReport } from '../flows/engine.ts';
+import { ackViolation, listViolations } from '../flows/ops.ts';
+import { ProbeRunner } from '../flows/probes.ts';
+import { activateFlow, createFlowVersion, listFlows } from '../flows/repo.ts';
+import { parseFlowYaml, validateFlow, FlowValidationError } from '../flows/schema.ts';
 import { providerNames } from '../ingest/providers/index.ts';
 import { audit } from '../ops/audit.ts';
 import { createLogger } from '../observability/logger.ts';
@@ -521,7 +527,168 @@ gaps.command('ignore <id>').action(async (id: string) => {
   });
 });
 
+async function withProbes<T>(
+  pool: Pool,
+  config: Config,
+  fn: (probes: ProbeRunner) => Promise<T>,
+): Promise<T> {
+  const probes = new ProbeRunner({
+    pool,
+    box: secretBox(config),
+    logger: createLogger(config.LOG_LEVEL),
+    allowPrivate: config.ALLOW_PRIVATE_PROBES,
+    allowHttp: config.ALLOW_HTTP_DESTINATIONS || config.ALLOW_PRIVATE_PROBES,
+  });
+  try {
+    return await fn(probes);
+  } finally {
+    await probes.close();
+  }
+}
+
+function printDryRun(r: DryRunReport): void {
+  console.log(
+    `dry run over ${r.anchors} anchors (${r.window.from.toISOString()} .. ${r.window.to.toISOString()})`,
+  );
+  for (const i of r.instances) {
+    console.log(`  ${i.anchorKey}`);
+    for (const s of i.steps) {
+      console.log(`    ${s.key.padEnd(28)} ${s.status.padEnd(14)} ${s.detail ?? ''}`);
+    }
+  }
+  console.log(
+    `summary: ${
+      Object.entries(r.summary)
+        .filter(([, n]) => n > 0)
+        .map(([k, n]) => `${k} ${n}`)
+        .join(', ') || 'nothing to evaluate'
+    }`,
+  );
+}
+
+function loadFlowFile(file: string): unknown {
+  return parseFlowYaml(readFileSync(file, 'utf8'));
+}
+
+const flow = program.command('flow').description('invariant flows (production invariants as code)');
+
+flow
+  .command('validate <file>')
+  .description('validate a flow YAML file and dry-run it against recent anchors (writes nothing)')
+  .option('--no-dry-run', 'only validate the file')
+  .action(async (file: string, opts: { dryRun: boolean }) => {
+    const def = validateFlow(loadFlowFile(file));
+    console.log(`valid: ${def.name} (${def.order.join(' → ')})`);
+    if (!opts.dryRun) return;
+    await withPool((pool, config) =>
+      withProbes(pool, config, async (probes) => {
+        printDryRun(await dryRun({ pool, logger: createLogger(config.LOG_LEVEL), probes }, def));
+      }),
+    );
+  });
+
+flow
+  .command('upload <file>')
+  .description('store a flow file as a new version')
+  .option('--activate', 'activate it immediately')
+  .action(async (file: string, opts: { activate?: boolean }) => {
+    const raw = loadFlowFile(file);
+    await withPool(async (pool) => {
+      const { flow: f, unchanged } = await createFlowVersion(pool, raw, CLI_ACTOR.name);
+      if (!unchanged) {
+        await audit(
+          pool,
+          CLI_ACTOR,
+          'flow.create',
+          { type: 'flow', id: f.id },
+          { name: f.name, version: f.version },
+        );
+      }
+      console.log(`${f.name} v${f.version}${unchanged ? ' (unchanged)' : ''}  id ${f.id}`);
+      if (opts.activate) {
+        await activateFlow(pool, f.id);
+        await audit(pool, CLI_ACTOR, 'flow.activate', { type: 'flow', id: f.id });
+        console.log('activated');
+      }
+    });
+  });
+
+flow.command('activate <id>').action(async (id: string) => {
+  await withPool(async (pool) => {
+    const f = await activateFlow(pool, id);
+    await audit(pool, CLI_ACTOR, 'flow.activate', { type: 'flow', id });
+    console.log(`${f.name} v${f.version} activated`);
+  });
+});
+
+flow.command('list').action(async () => {
+  await withPool(async (pool) => {
+    for (const f of await listFlows(pool)) {
+      console.log(
+        `${f.name}  v${f.version}  ${f.active ? 'active' : 'inactive'}  instances ${f.activeInstances}  open violations ${f.openViolations}  id ${f.id}`,
+      );
+    }
+  });
+});
+
+flow
+  .command('discover')
+  .description('run anchor discovery for every active flow now')
+  .action(async () => {
+    await withPool((pool, config) =>
+      withProbes(pool, config, async (probes) => {
+        for (const r of await discoverAll(
+          { pool, logger: createLogger(config.LOG_LEVEL), probes },
+          { force: true },
+        )) {
+          console.log(
+            `${r.flow}: ${r.status}  anchors ${r.anchors}  new instances ${r.created}${r.error ? `  (${r.error})` : ''}`,
+          );
+        }
+      }),
+    );
+  });
+
+const violations = program.command('violations').description('invariant violations');
+
+violations
+  .command('list')
+  .option('--closed', 'show closed violations instead of open ones')
+  .option('--flow <name>')
+  .option('--limit <n>', 'max rows', (v) => Number(v), 50)
+  .action(async (opts: { closed?: boolean; flow?: string; limit: number }) => {
+    await withPool(async (pool) => {
+      const res = await listViolations(pool, {
+        open: !opts.closed,
+        flow: opts.flow,
+        limit: opts.limit,
+      });
+      for (const v of res.items) {
+        console.log(
+          `${v.id}  ${v.flow}  ${v.anchorKey}  ${v.stepKey}  ${v.severity}  ${v.kind}  ${v.detail ?? ''}${v.closeReason ? `  [${v.closeReason}]` : ''}`,
+        );
+      }
+      if (res.items.length === 0)
+        console.log(opts.closed ? 'no closed violations' : 'no open violations');
+    });
+  });
+
+violations
+  .command('ack <id>')
+  .option('--note <text>')
+  .action(async (id: string, opts: { note?: string }) => {
+    await withPool(async (pool) => {
+      await ackViolation(pool, id, CLI_ACTOR, opts.note);
+      console.log('acknowledged');
+    });
+  });
+
 program.parseAsync().catch((err: unknown) => {
+  if (err instanceof FlowValidationError) {
+    console.error('invalid flow:');
+    for (const i of err.issues) console.error(`  ${i.path || '(root)'}: ${i.message}`);
+    process.exit(1);
+  }
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 });

@@ -740,6 +740,7 @@ remediationTarget:
 ```
 
 Rules:
+- `watch: true` on a step keeps re-checking it after it passed, until `closeAfter`; a later failure opens a violation (e.g. money parity broken by an out-of-band refund).
 - Templates (`{{...}}`) are only substituted into **bound parameters / URL path segments (URL-encoded) / JSON values** — never into SQL text. Validated at load.
 - Assertions available: `exists`, `not_null`, `equals`, `in`, `gte`, `lte`, `count_gte`, `money_parity`. JSONPath subset (`$.a.b[0].c`) implemented in-house (no eval).
 - Probe sources: `postgres` (read-only), `razorpay` (GET-only ops: `order_payments`, `payment`, `refunds_for_payment`), `http` (GET only), `hookwarden_events`, `checkpoints`, `attestation` (§20, signed state from a partner).
@@ -1036,18 +1037,19 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - [x] Tests: sweep correctness, idempotent re-sweep, late capture, throttle, request cap, pagination, E5, E9
 - **Done when:** disabling webhooks in mock-psp produces findings + recovered deliveries + alert. (Alert delivery lands with M6.)
 
-### M5 — Workflow reconciler
-- [ ] Flow YAML schema (zod), template safety, DAG validation, versioning, dry-run
-- [ ] Probe sources: postgres (read-only pool), razorpay, http GET, hookwarden_events, checkpoints
-- [ ] Assertions + JSONPath subset + money parity
+### M5 — Workflow reconciler (invariant engine)
+- [x] Flow YAML schema (zod), template safety, DAG validation, versioning, dry-run
+- [x] Probe sources: postgres (read-only tx + statement timeout), razorpay, http GET (SSRF-pinned), hookwarden_events, checkpoints
+- [x] Assertions + JSONPath subset + money parity
 - [x] Scheduler task table runner (SKIP LOCKED) — also used by M4/retention (built in M4)
-- [ ] Instance discovery, claim/lease, step state machine, deadlines, adaptive next check
-- [ ] Evidence recording (redacted, capped), violations open/auto-resolve/ack, instance close
-- [ ] Checkpoints API (reporter role)
-- [ ] UI: flows, instances, evidence timeline, violations
-- [ ] mock-store + flaky-3pl + traffic generator
-- [ ] Tests: state machine (fake clock), E6 (detection part), E7, E8, E12
-- **Done when:** sandbox shows violations only for injected faults, none for normal lag.
+- [x] Instance discovery, claim/lease, step state machine, deadlines, adaptive next check
+- [x] Evidence recording (redacted, capped, only on change), violations open/auto-resolve/ack, instance close
+- [x] `watch: true` steps keep being checked after they pass (catches E8 out-of-band refunds)
+- [x] Checkpoints API (reporter role)
+- [x] UI: flows, instances, evidence timeline, violations; CLI `flow validate/upload/activate/list/discover`, `violations list/ack`
+- [ ] mock-store + flaky-3pl + traffic generator → moved to M8 (sandbox); tests use a real host DB + programmable 3PL mock
+- [x] Tests: state machine (fake clock), E6 (detection part: manual_check + violation), E7 (lagging 3PL violates only its order), E8, E12 (lag within grace), lease fencing
+- **Done when:** sandbox shows violations only for injected faults, none for normal lag. (Integration test proves it for 5 scripted orders; the sandbox demo lands in M8.)
 
 ### M6 — Remediation & alerts
 - [ ] Remediation propose/approve/reject, two-person rule, idempotency key

@@ -28,6 +28,23 @@ import {
   updatePspConnectionInput,
 } from '../gaps/connections.ts';
 import { connectionHealth, ignoreGap, listGaps, recoverGap, sweepAll } from '../gaps/ops.ts';
+import { dryRun, type EngineDeps } from '../flows/engine.ts';
+import {
+  ackViolation,
+  checkpointInput,
+  getInstance,
+  listInstances,
+  listViolations,
+  recordCheckpoint,
+} from '../flows/ops.ts';
+import {
+  activateFlow,
+  createFlowVersion,
+  deactivateFlow,
+  flowVersions,
+  listFlows,
+} from '../flows/repo.ts';
+import { parseFlowYaml, validateFlow } from '../flows/schema.ts';
 import { audit, listAudit } from '../ops/audit.ts';
 import { notFound } from '../ops/errors.ts';
 import { getEvent, jobsForEvent, listEvents, replayEvent } from '../ops/events.ts';
@@ -45,7 +62,29 @@ export interface ApiDeps {
   allowPrivateReplay: boolean;
   redactKeys: readonly string[];
   logger: Logger;
+  /** Probe runner for dry runs (omitted → dry runs are skipped). */
+  engine?: EngineDeps;
 }
+
+const flowBody = z
+  .object({
+    yaml: z
+      .string()
+      .max(256 * 1024)
+      .optional(),
+    definition: z.record(z.string(), z.unknown()).optional(),
+    activate: z.boolean().default(false),
+    dryRun: z.boolean().default(true),
+  })
+  .refine(
+    (b) => (b.yaml === undefined) !== (b.definition === undefined),
+    'give exactly one of yaml or definition',
+  );
+
+const flowRaw = (b: {
+  yaml?: string | undefined;
+  definition?: Record<string, unknown> | undefined;
+}): unknown => (b.yaml !== undefined ? parseFlowYaml(b.yaml) : b.definition);
 
 export const API_PREFIX = '/api/v1';
 
@@ -445,6 +484,170 @@ export function apiRoutes(d: ApiDeps) {
         await ignoreGap(pool, params.id, actor);
         return { status: 'ignored' };
       },
+    }),
+
+    // ── Invariant engine ──
+    route({
+      method: 'GET',
+      url: '/flows',
+      role: 'viewer',
+      tag: 'flows',
+      summary:
+        'Flows (active version, or latest if none is active) with instance and violation counts',
+      handler: async () => ({ items: await listFlows(pool) }),
+    }),
+    route({
+      method: 'GET',
+      url: '/flows/:name/versions',
+      role: 'viewer',
+      tag: 'flows',
+      summary: 'All versions of a flow, newest first, with their definitions',
+      params: z.object({ name: z.string().min(1).max(64) }),
+      handler: async ({ params }) => ({ items: await flowVersions(pool, params.name) }),
+    }),
+    route({
+      method: 'POST',
+      url: '/flows/validate',
+      role: 'operator',
+      tag: 'flows',
+      summary: 'Validate a flow and dry-run it against recent anchors; writes nothing',
+      body: flowBody,
+      handler: async ({ body }) => {
+        const def = validateFlow(flowRaw(body));
+        const report = body.dryRun && d.engine ? await dryRun(d.engine, def) : null;
+        return { valid: true, name: def.name, steps: def.order, dryRun: report };
+      },
+    }),
+    route({
+      method: 'POST',
+      url: '/flows',
+      role: 'admin',
+      tag: 'flows',
+      summary: 'Upload a flow as a new version (YAML or JSON); optionally dry-run and activate',
+      status: 201,
+      body: flowBody,
+      handler: async ({ body, actor }) => {
+        const raw = flowRaw(body);
+        const def = validateFlow(raw);
+        // Dry run first: a flow whose probes cannot even run is not stored.
+        const report = body.dryRun && d.engine ? await dryRun(d.engine, def) : null;
+        const { flow, unchanged } = await createFlowVersion(pool, raw, actor.name);
+        if (!unchanged) {
+          await audit(
+            pool,
+            actor,
+            'flow.create',
+            { type: 'flow', id: flow.id },
+            { name: flow.name, version: flow.version },
+          );
+        }
+        const active = body.activate ? await activateFlow(pool, flow.id) : flow;
+        if (body.activate) {
+          await audit(
+            pool,
+            actor,
+            'flow.activate',
+            { type: 'flow', id: flow.id },
+            { name: flow.name, version: flow.version },
+          );
+        }
+        return { flow: { ...active, definition: undefined }, unchanged, dryRun: report };
+      },
+    }),
+    route({
+      method: 'POST',
+      url: '/flows/:id/activate',
+      role: 'admin',
+      tag: 'flows',
+      summary:
+        'Activate a flow version (the previously active version stops discovering new anchors)',
+      params: idParam,
+      handler: async ({ params, actor }) => {
+        const f = await activateFlow(pool, params.id);
+        await audit(
+          pool,
+          actor,
+          'flow.activate',
+          { type: 'flow', id: f.id },
+          { name: f.name, version: f.version },
+        );
+        return { ...f, definition: undefined };
+      },
+    }),
+    route({
+      method: 'POST',
+      url: '/flows/:name/deactivate',
+      role: 'admin',
+      tag: 'flows',
+      summary: 'Stop discovering new anchors for a flow (existing instances keep being checked)',
+      params: z.object({ name: z.string().min(1).max(64) }),
+      handler: async ({ params, actor }) => {
+        if (!(await deactivateFlow(pool, params.name))) throw notFound('active flow');
+        await audit(pool, actor, 'flow.deactivate', { type: 'flow', id: params.name });
+        return { status: 'inactive' };
+      },
+    }),
+    route({
+      method: 'GET',
+      url: '/instances',
+      role: 'viewer',
+      tag: 'flows',
+      summary: 'Flow instances (one per anchor, e.g. per order)',
+      query: z.object({
+        flow: z.string().optional(),
+        state: z.enum(['active', 'completed', 'closed']).optional(),
+        violation: z.stringbool().optional(),
+        anchor: z.string().max(200).optional(),
+        cursor,
+        limit,
+      }),
+      handler: ({ query }) => listInstances(pool, query),
+    }),
+    route({
+      method: 'GET',
+      url: '/instances/:id',
+      role: 'viewer',
+      tag: 'flows',
+      summary: 'One instance: step states, evidence timeline, violations',
+      params: idParam,
+      handler: ({ params }) => getInstance(pool, params.id),
+    }),
+    route({
+      method: 'GET',
+      url: '/violations',
+      role: 'viewer',
+      tag: 'flows',
+      summary: 'Invariant violations (newest first)',
+      query: z.object({
+        open: z.stringbool().optional(),
+        flow: z.string().optional(),
+        cursor,
+        limit,
+      }),
+      handler: ({ query }) => listViolations(pool, query),
+    }),
+    route({
+      method: 'POST',
+      url: '/violations/:id/ack',
+      role: 'operator',
+      tag: 'flows',
+      summary: 'Acknowledge a violation (fixed by hand / accepted); dependent steps continue',
+      params: idParam,
+      body: z.object({ note: z.string().max(1000).optional() }),
+      handler: async ({ params, body, actor }) => {
+        await ackViolation(pool, params.id, actor, body.note);
+        return { status: 'acknowledged' };
+      },
+    }),
+    route({
+      method: 'POST',
+      url: '/checkpoints',
+      role: 'reporter',
+      tag: 'flows',
+      summary: 'Host app reports step progress (closes blind spots such as a crash mid-call)',
+      status: 201,
+      body: checkpointInput,
+      handler: ({ body }) => recordCheckpoint(pool, body),
     }),
 
     // ── Tokens & audit ──

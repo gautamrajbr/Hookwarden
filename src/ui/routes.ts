@@ -15,6 +15,8 @@ import {
 } from '../ops/jobs.ts';
 import { getStats } from '../ops/stats.ts';
 import { connectionHealth, ignoreGap, listGaps, recoverGap } from '../gaps/ops.ts';
+import { ackViolation, getInstance, listInstances, listViolations } from '../flows/ops.ts';
+import { listFlows } from '../flows/repo.ts';
 import {
   authenticate,
   CSRF_COOKIE,
@@ -242,7 +244,7 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
               ${card(s.openCircuits, 'open circuits', '/ui/endpoints')}
               ${card(s.rejectedLast24h, 'rejected · 24h')}
               ${card(s.openGaps, 'missing webhooks (gaps)', '/ui/gaps')}
-              ${card(s.openViolations, 'open invariant violations')}
+              ${card(s.openViolations, 'open invariant violations', '/ui/violations')}
             </div>`,
         );
       }),
@@ -699,6 +701,269 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
       }),
     );
 
+    // ── Invariant engine ──
+    const uuidRe = /^[0-9a-f-]{36}$/;
+    ui.get(
+      '/ui/flows',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const q = req.query as { flow?: string; violation?: string; cursor?: string };
+        const flows = await listFlows(d.pool);
+        const flow = blank(q.flow);
+        const inst = await listInstances(d.pool, {
+          flow,
+          violation: q.violation === '1' ? true : undefined,
+          cursor: uuidRe.test(q.cursor ?? '') ? q.cursor : undefined,
+          limit: 50,
+        });
+        return page(
+          'Flows',
+          { actor, csrf, nav: 'flows' },
+          html`<h1>Flows</h1>
+            <p class="muted">
+              Production invariants as code: for every anchor (e.g. an order), each step must become
+              true within its grace window. Upload with
+              <span class="mono">hookwarden flow upload flow.yaml --activate</span>.
+            </p>
+            <table>
+              <tr>
+                <th>Flow</th>
+                <th>Version</th>
+                <th>State</th>
+                <th>Active instances</th>
+                <th>Open violations</th>
+              </tr>
+              ${flows.map(
+                (f) =>
+                  html`<tr>
+                    <td><a href="/ui/flows?flow=${f.name}">${f.name}</a></td>
+                    <td>
+                      v${f.version}${f.latestVersion > f.version ? html` <span class="muted">(v${f.latestVersion} uploaded)</span>` : ''}
+                    </td>
+                    <td>${pill(f.active ? 'active' : 'paused')}</td>
+                    <td>${f.activeInstances}</td>
+                    <td>
+                      ${f.openViolations > 0 ? html`<a href="/ui/violations?flow=${f.name}">${f.openViolations}</a>` : '0'}
+                    </td>
+                  </tr>`,
+              )}
+              ${
+                flows.length === 0
+                  ? html`<tr>
+                      <td colspan="5" class="muted">No flows yet.</td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            <div class="row">
+              <h2 style="flex:1">Instances${flow ? html` · ${flow}` : ''}</h2>
+              <a href="/ui/flows?${flow ? `flow=${flow}&` : ''}violation=1">only with violations</a>
+            </div>
+            <table>
+              <tr>
+                <th>Anchor</th>
+                <th>Flow</th>
+                <th>Started</th>
+                <th>Progress</th>
+                <th>State</th>
+                <th>Next check</th>
+              </tr>
+              ${inst.items.map(
+                (i) =>
+                  html`<tr>
+                    <td class="mono"><a href="/ui/instances/${i.id}">${i.anchorKey}</a></td>
+                    <td>${i.flow} v${i.version}</td>
+                    <td>${timeAgo(i.startedAt)}</td>
+                    <td>${i.stepsDone}/${i.stepsTotal}</td>
+                    <td>${pill(i.state)} ${i.hasViolation ? pill('violated') : ''}</td>
+                    <td>${i.state === 'active' ? timeAgo(i.nextCheckAt) : '—'}</td>
+                  </tr>`,
+              )}
+              ${
+                inst.items.length === 0
+                  ? html`<tr>
+                      <td colspan="6" class="muted">No instances.</td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            ${inst.nextCursor ? html`<p><a href="/ui/flows?${flow ? `flow=${flow}&` : ''}cursor=${inst.nextCursor}">Older →</a></p>` : ''}`,
+        );
+      }),
+    );
+
+    ui.get(
+      '/ui/instances/:id',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const { id } = req.params as { id: string };
+        if (!uuidRe.test(id)) throw new OpsError(400, 'bad_request', 'invalid id');
+        const i = await getInstance(d.pool, id);
+        const canAck = roleAllows(actor.role, 'operator');
+        return page(
+          `${i.flow} · ${i.anchorKey}`,
+          { actor, csrf, nav: 'flows' },
+          html`<h1>${i.flow} <span class="mono">${i.anchorKey}</span></h1>
+            <p>
+              ${pill(i.state)} started ${timeAgo(i.startedAt)} · v${i.version} · closes
+              ${timeAgo(i.closesAt)}
+            </p>
+            <div class="steps">
+              ${i.steps.map(
+                (s) =>
+                  html`<div class="step">
+                    <div class="k">${s.key}</div>
+                    <div>${pill(s.status)}</div>
+                    <div class="muted">
+                      ${s.deadlineAt ? html`deadline ${timeAgo(s.deadlineAt)}` : 'not eligible yet'}
+                    </div>
+                    ${s.lastDetail ? html`<div class="muted">${s.lastDetail}</div>` : ''}
+                  </div>`,
+              )}
+            </div>
+            <h2>Violations</h2>
+            <table>
+              <tr>
+                <th>Step</th>
+                <th>Kind</th>
+                <th>Severity</th>
+                <th>Opened</th>
+                <th>Detail</th>
+                <th>Status</th>
+                <th></th>
+              </tr>
+              ${i.violations.map(
+                (v) =>
+                  html`<tr>
+                    <td>${v.stepKey}</td>
+                    <td>${pill(v.kind)}</td>
+                    <td>${pill(v.severity)}</td>
+                    <td>${timeAgo(v.openedAt)}</td>
+                    <td class="muted">${v.detail ?? ''}</td>
+                    <td>
+                      ${v.closedAt ? html`${v.closeReason ?? ''} <span class="muted">by ${v.closedBy ?? '?'}</span>` : pill('open')}
+                    </td>
+                    <td>
+                      ${canAck && !v.closedAt ? html`<form method="post" action="/ui/violations/${v.id}/ack" class="inline"><input type="hidden" name="_csrf" value="${csrf}" /><button type="submit">Acknowledge</button></form>` : ''}
+                    </td>
+                  </tr>`,
+              )}
+              ${
+                i.violations.length === 0
+                  ? html`<tr>
+                      <td colspan="7" class="muted">None.</td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            <h2>Evidence</h2>
+            <table>
+              <tr>
+                <th>When</th>
+                <th>Step</th>
+                <th>Probe</th>
+                <th>Outcome</th>
+                <th>Detail</th>
+              </tr>
+              ${i.evidence.map(
+                (e) =>
+                  html`<tr>
+                    <td>${timeAgo(e.at)}</td>
+                    <td>${e.stepKey}</td>
+                    <td class="mono">${e.probe}</td>
+                    <td>${pill(e.outcome)}</td>
+                    <td>
+                      <div>${e.note ?? ''}</div>
+                      ${
+                        e.observed === null
+                          ? ''
+                          : html`<details>
+                              <summary class="muted">observed</summary>
+                              <pre>${JSON.stringify(e.observed, null, 2)}</pre>
+                            </details>`
+                      }
+                    </td>
+                  </tr>`,
+              )}
+            </table>
+            <h2>Anchor</h2>
+            <pre>${JSON.stringify(i.anchorData, null, 2)}</pre>`,
+        );
+      }),
+    );
+
+    ui.get(
+      '/ui/violations',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const q = req.query as { msg?: string; flow?: string; closed?: string; cursor?: string };
+        const open = q.closed !== '1';
+        const res = await listViolations(d.pool, {
+          open,
+          flow: blank(q.flow),
+          cursor: uuidRe.test(q.cursor ?? '') ? q.cursor : undefined,
+          limit: 50,
+        });
+        const canAck = roleAllows(actor.role, 'operator') && open;
+        return page(
+          'Violations',
+          { actor, csrf, nav: 'violations' },
+          html`${q.msg ? html`<div class="flash">${q.msg}</div>` : ''}
+            <div class="row">
+              <h1 style="flex:1">${open ? 'Open violations' : 'Closed violations'}</h1>
+              <a href="/ui/violations${open ? '?closed=1' : ''}"
+                >${open ? 'show closed' : 'show open'}</a
+              >
+            </div>
+            <table>
+              <tr>
+                <th>Opened</th>
+                <th>Flow</th>
+                <th>Anchor</th>
+                <th>Step</th>
+                <th>Severity</th>
+                <th>Detail</th>
+                <th></th>
+              </tr>
+              ${res.items.map(
+                (v) =>
+                  html`<tr>
+                    <td>${timeAgo(v.openedAt)}</td>
+                    <td>${v.flow}</td>
+                    <td class="mono"><a href="/ui/instances/${v.instanceId}">${v.anchorKey}</a></td>
+                    <td>${v.stepKey} ${v.kind === 'manual_check' ? pill('manual_check') : ''}</td>
+                    <td>${pill(v.severity)}</td>
+                    <td class="muted">
+                      ${v.detail ?? ''}${v.closedAt ? html` · ${v.closeReason ?? ''}` : ''}
+                    </td>
+                    <td>
+                      ${canAck ? html`<form method="post" action="/ui/violations/${v.id}/ack" class="inline"><input type="hidden" name="_csrf" value="${csrf}" /><button type="submit">Acknowledge</button></form>` : ''}
+                    </td>
+                  </tr>`,
+              )}
+              ${
+                res.items.length === 0
+                  ? html`<tr>
+                      <td colspan="7" class="muted">
+                        ${open ? 'No open violations. Every invariant holds.' : 'None.'}
+                      </td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            ${res.nextCursor ? html`<p><a href="/ui/violations?${open ? '' : 'closed=1&'}cursor=${res.nextCursor}">Older →</a></p>` : ''}`,
+        );
+      }),
+    );
+
+    ui.post(
+      '/ui/violations/:id/ack',
+      guard('operator', async (req, reply, actor) => {
+        const { id } = req.params as { id: string };
+        if (!uuidRe.test(id)) throw new OpsError(400, 'bad_request', 'invalid id');
+        await ackViolation(d.pool, id, actor);
+        await reply.redirect(`/ui/violations?msg=${encodeURIComponent('Violation acknowledged.')}`);
+        return undefined;
+      }),
+    );
+
     // ── Endpoints ──
     ui.get(
       '/ui/endpoints',
@@ -860,7 +1125,7 @@ function page(
             ? html`<header>
                 <div class="brand">Hookwarden<small>invariants as code</small></div>
                 <nav>
-                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/gaps', 'gaps', 'Gaps')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
+                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/gaps', 'gaps', 'Gaps')}${link('/ui/flows', 'flows', 'Flows')}${link('/ui/violations', 'violations', 'Violations')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
                 </nav>
                 <span class="muted">${ctx.actor.name} · ${ctx.actor.role}</span>
                 <form method="post" action="/ui/logout">
