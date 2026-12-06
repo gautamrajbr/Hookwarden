@@ -1,6 +1,8 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { migrationStatus } from '../db/migrate.ts';
 import { registerIngestRoutes, type IngestDeps } from '../ingest/routes.ts';
+import { registerUi, type UiDeps } from '../ui/routes.ts';
+import { registerApi, type ApiDeps } from './v1.ts';
 import type { Pool } from '../db/pool.ts';
 import type { Logger } from '../observability/logger.ts';
 
@@ -14,6 +16,8 @@ export interface ServerDeps {
   trustProxyHops?: number;
   /** Enables POST /in/:slug. Omitted for roles that don't serve ingest. */
   ingest?: Omit<IngestDeps, 'pool'>;
+  /** Operator REST API (/api/v1) and UI (/ui). */
+  operator?: Omit<ApiDeps, 'pool'> & Omit<UiDeps, 'pool' | 'sessionSecret'>;
 }
 
 function trustProxy(hops: number): boolean | ((addr: string, hop: number) => boolean) {
@@ -21,13 +25,14 @@ function trustProxy(hops: number): boolean | ((addr: string, hop: number) => boo
 }
 
 export function buildServer(deps: ServerDeps) {
-  const app = Fastify({
+  // Typed as the default instance so plugins don't depend on pino's concrete logger type.
+  const app: FastifyInstance = Fastify({
     loggerInstance: deps.logger,
     trustProxy: trustProxy(deps.trustProxyHops ?? 0),
     // Global hard cap; ingest routes lower it per endpoint (§6).
     bodyLimit: 10 * 1024 * 1024,
     return503OnClosing: true,
-  });
+  }) as unknown as FastifyInstance;
 
   app.get('/healthz', () => ({ status: 'ok' }));
 
@@ -57,6 +62,11 @@ export function buildServer(deps: ServerDeps) {
     void app.register(async (scope) => {
       await registerIngestRoutes(scope, { ...ingest, pool: deps.pool });
     });
+  }
+
+  if (deps.operator) {
+    registerApi(app, { ...deps.operator, pool: deps.pool });
+    registerUi(app, { ...deps.operator, pool: deps.pool });
   }
 
   return app;
