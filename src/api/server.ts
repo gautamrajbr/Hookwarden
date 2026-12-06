@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import { migrationStatus } from '../db/migrate.ts';
+import { registerIngestRoutes, type IngestDeps } from '../ingest/routes.ts';
 import type { Pool } from '../db/pool.ts';
 import type { Logger } from '../observability/logger.ts';
 
@@ -11,6 +12,8 @@ export interface ServerDeps {
   migrationsDir?: string;
   /** Trust X-Forwarded-* from this many proxy hops (0 = none). Never trust blindly: clients could spoof their IP. */
   trustProxyHops?: number;
+  /** Enables POST /in/:slug. Omitted for roles that don't serve ingest. */
+  ingest?: Omit<IngestDeps, 'pool'>;
 }
 
 function trustProxy(hops: number): boolean | ((addr: string, hop: number) => boolean) {
@@ -48,6 +51,13 @@ export function buildServer(deps: ServerDeps) {
     const ok = Object.values(checks).every(Boolean);
     return reply.code(ok ? 200 : 503).send({ status: ok ? 'ready' : 'not_ready', checks });
   });
+
+  if (deps.ingest) {
+    const ingest = deps.ingest;
+    void app.register(async (scope) => {
+      await registerIngestRoutes(scope, { ...ingest, pool: deps.pool });
+    });
+  }
 
   return app;
 }
