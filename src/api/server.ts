@@ -17,7 +17,7 @@ export interface ServerDeps {
   /** Enables POST /in/:slug. Omitted for roles that don't serve ingest. */
   ingest?: Omit<IngestDeps, 'pool'>;
   /** Operator REST API (/api/v1) and UI (/ui). */
-  operator?: Omit<ApiDeps, 'pool'> & Omit<UiDeps, 'pool' | 'sessionSecret'>;
+  operator?: Omit<ApiDeps, 'pool' | 'logger'> & Omit<UiDeps, 'pool' | 'sessionSecret'>;
 }
 
 function trustProxy(hops: number): boolean | ((addr: string, hop: number) => boolean) {
@@ -65,7 +65,7 @@ export function buildServer(deps: ServerDeps) {
   }
 
   if (deps.operator) {
-    registerApi(app, { ...deps.operator, pool: deps.pool });
+    registerApi(app, { ...deps.operator, pool: deps.pool, logger: deps.logger });
     registerUi(app, { ...deps.operator, pool: deps.pool });
   }
 

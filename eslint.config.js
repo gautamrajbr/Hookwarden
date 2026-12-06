@@ -23,7 +23,7 @@ export default tseslint.config(
     ...tseslint.configs.disableTypeChecked,
   },
   {
-    files: ['scripts/**', 'src/cli/**'],
+    files: ['scripts/**', 'src/cli/**', 'sandbox/**'],
     rules: { 'no-console': 'off' },
   },
 );

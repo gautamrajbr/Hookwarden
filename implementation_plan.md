@@ -1027,20 +1027,20 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** operator can find a DLQ event in UI, replay to `http://localhost:4000`, see attempt history.
 
 ### M4 — Gap detector
-- [ ] Razorpay GET-only client (payments, refunds, order payments), token bucket, 429 adaptive throttle
-- [ ] Sweep task with windows, overlap, high-water mark
-- [ ] Natural-key matching, findings, auto-recover synthesizer, late-webhook resolution
-- [ ] Disabled-webhook detector
-- [ ] mock-psp (API subset + webhook sender + chaos knobs)
-- [ ] API + UI page for gaps; CLI
-- [ ] Tests: sweep correctness, idempotent re-sweep, throttle, E5, E9
-- **Done when:** disabling webhooks in mock-psp produces findings + recovered deliveries + alert.
+- [x] Razorpay GET-only client (payments, refunds, order payments), token bucket, 429 adaptive throttle
+- [x] Sweep task with windows, overlap, high-water mark (full re-check pass every 5 min + incremental tail between passes; half-open windows)
+- [x] Natural-key matching, findings, auto-recover synthesizer, late-webhook resolution (ignored findings are never auto-recovered)
+- [x] Disabled-webhook detector (ratio signal → UI banner + warning log; alert channel wired in M6)
+- [x] mock-psp (API subset + webhook sender + chaos knobs; counts non-GET calls to prove read-only)
+- [x] API + UI page for gaps; CLI (`psp add/list/set/sweep`, `gaps list/recover/ignore`)
+- [x] Tests: sweep correctness, idempotent re-sweep, late capture, throttle, request cap, pagination, E5, E9
+- **Done when:** disabling webhooks in mock-psp produces findings + recovered deliveries + alert. (Alert delivery lands with M6.)
 
 ### M5 — Workflow reconciler
 - [ ] Flow YAML schema (zod), template safety, DAG validation, versioning, dry-run
 - [ ] Probe sources: postgres (read-only pool), razorpay, http GET, hookwarden_events, checkpoints
 - [ ] Assertions + JSONPath subset + money parity
-- [ ] Scheduler task table runner (SKIP LOCKED) — also used by M4/retention
+- [x] Scheduler task table runner (SKIP LOCKED) — also used by M4/retention (built in M4)
 - [ ] Instance discovery, claim/lease, step state machine, deadlines, adaptive next check
 - [ ] Evidence recording (redacted, capped), violations open/auto-resolve/ack, instance close
 - [ ] Checkpoints API (reporter role)
