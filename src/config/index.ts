@@ -52,6 +52,12 @@ const envSchema = z.object({
   ALERT_REPEAT_HOURS: z.coerce.number().min(0.25).max(168).default(6),
   /** Base URL of the UI, used for links in alerts (e.g. https://hookwarden.example.com). */
   PUBLIC_URL: z.url().optional(),
+  /** Prometheus /metrics on a separate listener; 0 disables it. */
+  METRICS_PORT: z.coerce.number().int().min(0).max(65535).default(9464),
+  METRICS_HOST: z.string().default('0.0.0.0'),
+  /** OTLP/HTTP collector base URL (e.g. http://otel-collector:4318); tracing is off when unset. */
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.url().optional(),
+  OTEL_SERVICE_NAME: z.string().default('hookwarden'),
 });
 
 export type Config = z.infer<typeof envSchema>;

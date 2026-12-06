@@ -1062,10 +1062,11 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** E6 passes end-to-end. ✔ (`test/integration/remediation.test.ts`)
 
 ### M7 — Observability
-- [ ] Prometheus metrics §12, separate metrics port option
-- [ ] OpenTelemetry tracing + OTLP exporter, trace propagation to destinations
-- [ ] Grafana dashboard JSON + Prometheus alert rules
-- **Done when:** sandbox Grafana shows live ingest/delivery/violations; Jaeger shows ingest→deliver trace.
+- [x] Prometheus metrics §12 on a separate port (`METRICS_PORT`, default 9464); state gauges read from Postgres (same value on every replica)
+- [x] OpenTelemetry tracing + OTLP/HTTP exporter (off unless `OTEL_EXPORTER_OTLP_ENDPOINT`); traceparent stored on the event so ingest → queue → delivery is one trace; `traceparent` sent to destinations
+- [x] Grafana dashboard JSON + Prometheus alert rules + runbooks (`deploy/observability`, `docs/runbooks.md`)
+- [x] Tests: exposition format, separate listener, cross-queue trace with parent/child spans
+- **Done when:** sandbox Grafana shows live ingest/delivery/violations; Jaeger shows ingest→deliver trace. (Trace linkage proven in tests; visual check needs the Docker sandbox in M8/M9.)
 
 ### M8 — Sandbox & full E2E suite
 - [ ] `docker-compose.sandbox.yml` and no-Docker `npm run sandbox`

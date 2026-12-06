@@ -1,3 +1,6 @@
+import { SpanStatusCode } from '@opentelemetry/api';
+import { contextFromTraceparent, currentTraceparent, withSpan } from '../observability/tracing.ts';
+import { metrics } from '../observability/metrics.ts';
 import { hostname } from 'node:os';
 import type { SecretBox } from '../crypto/secretbox.ts';
 import type { Pool } from '../db/pool.ts';
@@ -224,19 +227,41 @@ export class DeliveryWorker {
     if (job.event.eventType) headers['x-hookwarden-event-type'] = job.event.eventType;
 
     const startedAt = new Date();
-    const result = await this.sender
-      .send({
-        url,
-        headers,
-        body: job.event.body,
-        timeoutMs: dest.timeoutMs,
-        allowPrivate: dest.allowPrivateNetwork || job.allowPrivateNetwork,
-        allowHttp: this.opts.allowHttp,
-        poolKey: dest.id,
-      })
-      .catch((err: unknown): SendResult =>
-        emptyResult(err instanceof Error ? err.message : String(err)),
-      );
+    const result = await withSpan(
+      'delivery.send',
+      {
+        'hookwarden.job_id': job.id,
+        'hookwarden.event_id': job.eventId,
+        'hookwarden.destination': dest.name,
+        'hookwarden.attempt': job.attempt,
+        'hookwarden.kind': job.kind,
+      },
+      async (span) => {
+        const tp = currentTraceparent();
+        if (tp) headers.traceparent = tp;
+        const r = await this.sender
+          .send({
+            url,
+            headers,
+            body: job.event.body,
+            timeoutMs: dest.timeoutMs,
+            allowPrivate: dest.allowPrivateNetwork || job.allowPrivateNetwork,
+            allowHttp: this.opts.allowHttp,
+            poolKey: dest.id,
+          })
+          .catch((err: unknown): SendResult =>
+            emptyResult(err instanceof Error ? err.message : String(err)),
+          );
+        span.setAttribute('hookwarden.outcome', r.outcome.kind);
+        if (r.outcome.kind === 'response')
+          span.setAttribute('http.response.status_code', r.outcome.status);
+        if (r.outcome.kind !== 'response' || r.outcome.status >= 300) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: r.outcome.kind });
+        }
+        return r;
+      },
+      contextFromTraceparent(job.event.traceparent),
+    );
 
     const decision = decide(result.outcome, job.attempt, {
       maxAttempts: job.maxAttempts,
@@ -275,6 +300,11 @@ export class DeliveryWorker {
       circuitConfig: this.circuitCfg,
     });
     const log = this.opts.logger;
+    const destination = job.destination?.name ?? 'deleted';
+    metrics.deliveryAttempts.inc({ destination, kind: job.kind, outcome: result.outcome.kind });
+    if (result.durationMs > 0)
+      metrics.deliveryDuration.observe({ destination }, result.durationMs / 1000);
+    if (r.leaseLost) metrics.leaseLost.inc({ component: 'delivery' });
     if (r.leaseLost) log.warn({ jobId: job.id }, 'lease lost; result discarded');
     else if (decision.state === 'dead')
       log.warn({ jobId: job.id, reason: decision.reason }, 'job moved to DLQ');

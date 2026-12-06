@@ -1,3 +1,4 @@
+import { metrics } from '../observability/metrics.ts';
 import { parseRetryAfter } from '../delivery/backoff.ts';
 import type { RateBudget } from './rate-budget.ts';
 
@@ -97,8 +98,10 @@ export class RazorpayClient {
         redirect: 'error',
       });
     } catch (err) {
+      metrics.pspRequests.inc({ status: 'network_error' });
       throw new PspError(`request failed: ${(err as Error).message}`, null);
     }
+    metrics.pspRequests.inc({ status: String(res.status) });
     if (res.status === 429) {
       const ms = parseRetryAfter(res.headers.get('retry-after') ?? undefined, Date.now()) ?? 30_000;
       this.budget.throttle(ms);
