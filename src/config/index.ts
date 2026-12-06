@@ -33,6 +33,12 @@ const envSchema = z.object({
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(1000).default(32),
   WORKER_POLL_MS: z.coerce.number().int().min(50).max(60_000).default(1000),
   CIRCUIT_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(1000).default(10),
+  /** Signs UI session cookies. If unset, a random per-process key is used (sessions reset on restart). */
+  SESSION_SECRET: z.string().min(32, 'SESSION_SECRET must be at least 32 characters').optional(),
+  /** Comma-separated JSON keys masked in UI/API views of event bodies. */
+  REDACT_KEYS: z.string().optional(),
+  /** Set when served over plain http (local dev) so session cookies work without TLS. */
+  INSECURE_COOKIES: bool.default(false),
   INGEST_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(3000),
   SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(30_000),
   ALLOW_PRIVATE_REPLAY: bool.default(false),

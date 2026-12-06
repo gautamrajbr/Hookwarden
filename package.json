@@ -17,7 +17,7 @@
   "scripts": {
     "dev": "node --env-file-if-exists=.env --watch src/main.ts",
     "start": "node dist/main.js",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node -e \"require('fs').cpSync('src/ui/static','dist/ui/static',{recursive:true})\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",

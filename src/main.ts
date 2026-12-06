@@ -1,6 +1,8 @@
 import { buildServer } from './api/server.ts';
 import { ConfigError, loadConfig } from './config/index.ts';
+import { randomBytes } from 'node:crypto';
 import { LocalKeyProvider, SecretBox } from './crypto/secretbox.ts';
+import { parseRedactKeys } from './ops/redact.ts';
 import { createPool } from './db/pool.ts';
 import { DeliveryWorker } from './delivery/worker.ts';
 import { createLogger } from './observability/logger.ts';
@@ -46,6 +48,15 @@ async function main(): Promise<void> {
     ),
   );
 
+  if (serveIngest && !config.SESSION_SECRET) {
+    logger.warn(
+      'SESSION_SECRET not set: using a random key; UI sessions reset on restart and do not work across instances',
+    );
+  }
+  const sessionSecret = config.SESSION_SECRET
+    ? Buffer.from(config.SESSION_SECRET, 'utf8')
+    : randomBytes(32);
+
   const runWorker = config.HOOKWARDEN_ROLE === 'worker' || config.HOOKWARDEN_ROLE === 'all';
   const worker = runWorker
     ? new DeliveryWorker({
@@ -65,6 +76,15 @@ async function main(): Promise<void> {
     trustProxyHops: config.TRUST_PROXY_HOPS,
     ...(worker && { readinessChecks: { delivery_worker: () => worker.healthy() } }),
     ...(serveIngest && {
+      operator: {
+        box,
+        sessionSecret,
+        allowUnsigned: config.ALLOW_UNSIGNED_ENDPOINTS,
+        allowHttp: config.ALLOW_HTTP_DESTINATIONS,
+        allowPrivateReplay: config.ALLOW_PRIVATE_REPLAY,
+        redactKeys: parseRedactKeys(config.REDACT_KEYS),
+        secureCookies: !config.INSECURE_COOKIES,
+      },
       ingest: {
         box,
         allowUnsigned: config.ALLOW_UNSIGNED_ENDPOINTS,

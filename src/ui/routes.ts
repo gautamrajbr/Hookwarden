@@ -1,0 +1,730 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { readFileSync } from 'node:fs';
+import { verifyToken } from '../auth/tokens.ts';
+import type { Pool } from '../db/pool.ts';
+import { listEndpoints, updateEndpoint } from '../endpoints/repo.ts';
+import { audit, listAudit, type Actor } from '../ops/audit.ts';
+import { OpsError } from '../ops/errors.ts';
+import { getEvent, listEvents, replayEvent } from '../ops/events.ts';
+import {
+  bulkRetryDead,
+  listAttempts,
+  listJobs,
+  retryDeadJob,
+  type AttemptItem,
+} from '../ops/jobs.ts';
+import { getStats } from '../ops/stats.ts';
+import {
+  authenticate,
+  CSRF_COOKIE,
+  newCsrfToken,
+  parseCookies,
+  roleAllows,
+  SESSION_COOKIE,
+  SESSION_TTL_SEC,
+  signSession,
+  type Role,
+} from '../api/auth.ts';
+import { html, raw, timeAgo, type Safe } from './html.ts';
+
+export interface UiDeps {
+  pool: Pool;
+  sessionSecret: Buffer;
+  secureCookies: boolean;
+  allowPrivateReplay: boolean;
+  allowHttp: boolean;
+  redactKeys: readonly string[];
+}
+
+const CSS = readFileSync(new URL('./static/app.css', import.meta.url), 'utf8');
+
+const CSP = [
+  "default-src 'none'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+].join('; ');
+
+type UiActor = Actor & { via: 'token' | 'session'; tokenId: string };
+
+const pill = (v: string | null | undefined): Safe =>
+  html`<span class="pill ${v ?? ''}">${v ?? '—'}</span>`;
+const short = (id: string): string => id.slice(-12);
+const blank = (v: string | undefined): string | undefined =>
+  v === undefined || v === '' ? undefined : v;
+
+function cookie(
+  name: string,
+  value: string,
+  opts: { secure: boolean; maxAge: number; httpOnly: boolean },
+): string {
+  return [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'SameSite=Strict',
+    `Max-Age=${opts.maxAge}`,
+    opts.httpOnly ? 'HttpOnly' : '',
+    opts.secure ? 'Secure' : '',
+  ]
+    .filter(Boolean)
+    .join('; ');
+}
+
+export function registerUi(app: FastifyInstance, d: UiDeps): void {
+  void app.register((ui, _opts, done) => {
+    ui.addContentTypeParser(
+      'application/x-www-form-urlencoded',
+      { parseAs: 'string', bodyLimit: 64 * 1024 },
+      (_req, body, done) => {
+        done(null, Object.fromEntries(new URLSearchParams(body as string)));
+      },
+    );
+
+    ui.addHook('onSend', (_req, reply, payload, done) => {
+      reply.header('content-security-policy', CSP);
+      reply.header('x-frame-options', 'DENY');
+      reply.header('x-content-type-options', 'nosniff');
+      reply.header('referrer-policy', 'no-referrer');
+      reply.header('cache-control', 'no-store');
+      done(null, payload);
+    });
+
+    ui.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
+      const status = err instanceof OpsError ? err.status : (err.statusCode ?? 500);
+      if (status >= 500) req.log.error({ err }, 'ui error');
+      const msg = status >= 500 ? 'Something went wrong. Check server logs.' : err.message;
+      return reply
+        .code(status)
+        .type('text/html')
+        .send(page('Error', null, html`<div class="flash err">${msg}</div>`).value);
+    });
+
+    const csrfFor = (req: FastifyRequest, reply: FastifyReply): string => {
+      const existing = parseCookies(req.headers.cookie)[CSRF_COOKIE];
+      if (existing && existing.length >= 20) return existing;
+      const t = newCsrfToken();
+      reply.header(
+        'set-cookie',
+        cookie(CSRF_COOKIE, t, {
+          secure: d.secureCookies,
+          maxAge: SESSION_TTL_SEC,
+          httpOnly: true,
+        }),
+      );
+      return t;
+    };
+
+    const checkCsrf = (req: FastifyRequest): void => {
+      const body = (req.body ?? {}) as Record<string, string>;
+      const c = parseCookies(req.headers.cookie)[CSRF_COOKIE];
+      if (!c || body._csrf !== c)
+        throw new OpsError(403, 'csrf', 'invalid or missing CSRF token; reload the page');
+    };
+
+    /** Authenticated page handler with role check; unauthenticated users go to the login page. */
+    const guard =
+      (
+        role: Role,
+        fn: (
+          req: FastifyRequest,
+          reply: FastifyReply,
+          actor: UiActor,
+          csrf: string,
+        ) => Promise<Safe | undefined>,
+      ) =>
+      async (req: FastifyRequest, reply: FastifyReply) => {
+        const actor = await authenticate(req, { db: d.pool, sessionSecret: d.sessionSecret });
+        if (!actor) return reply.redirect('/ui/login');
+        if (req.method === 'POST') checkCsrf(req);
+        if (!roleAllows(actor.role, role))
+          throw new OpsError(
+            403,
+            'forbidden',
+            `This page needs the ${role} role (you are ${actor.role}).`,
+          );
+        const out = await fn(req, reply, actor, csrfFor(req, reply));
+        if (reply.sent) return reply;
+        return reply.type('text/html').send(out?.value ?? '');
+      };
+
+    ui.get('/', (_req, reply) => reply.redirect('/ui'));
+    ui.get('/ui/static/app.css', (_req, reply) =>
+      reply.type('text/css').header('cache-control', 'public, max-age=3600').send(CSS),
+    );
+
+    // ── Login / logout ──
+    ui.get('/ui/login', (req, reply) => {
+      const csrf = csrfFor(req, reply);
+      const err = (req.query as { e?: string }).e;
+      return reply.type('text/html').send(
+        page(
+          'Sign in',
+          null,
+          html`<div class="login card">
+            <h1>Hookwarden</h1>
+            <p class="muted">
+              Production invariants as code. Paste an API token (create one with
+              <code>hookwarden token create --name you --role admin</code>).
+            </p>
+            ${err ? html`<div class="flash err">Invalid or revoked token.</div>` : ''}
+            <form method="post" action="/ui/login">
+              <input type="hidden" name="_csrf" value="${csrf}" />
+              <label
+                >API token<input type="password" name="token" autocomplete="off" required
+              /></label>
+              <button class="primary" type="submit">Sign in</button>
+            </form>
+          </div>`,
+        ).value,
+      );
+    });
+
+    ui.post('/ui/login', async (req, reply) => {
+      checkCsrf(req);
+      const token = ((req.body ?? {}) as Record<string, string>).token ?? '';
+      const t = await verifyToken(d.pool, token.trim());
+      if (!t) return reply.redirect('/ui/login?e=1');
+      await audit(d.pool, { name: t.name, role: t.role, ip: req.ip }, 'ui.login', {
+        type: 'token',
+        id: t.id,
+      });
+      reply.header('set-cookie', [
+        cookie(SESSION_COOKIE, signSession(d.sessionSecret, t.id), {
+          secure: d.secureCookies,
+          maxAge: SESSION_TTL_SEC,
+          httpOnly: true,
+        }),
+        cookie(CSRF_COOKIE, newCsrfToken(), {
+          secure: d.secureCookies,
+          maxAge: SESSION_TTL_SEC,
+          httpOnly: true,
+        }),
+      ]);
+      return reply.redirect('/ui');
+    });
+
+    ui.post(
+      '/ui/logout',
+      guard('viewer', async (_req, reply) => {
+        reply.header('set-cookie', [
+          cookie(SESSION_COOKIE, '', { secure: d.secureCookies, maxAge: 0, httpOnly: true }),
+          cookie(CSRF_COOKIE, '', { secure: d.secureCookies, maxAge: 0, httpOnly: true }),
+        ]);
+        await reply.redirect('/ui/login');
+        return undefined;
+      }),
+    );
+
+    // ── Dashboard ──
+    ui.get(
+      '/ui',
+      guard('viewer', async (_req, _reply, actor, csrf) => {
+        const s = await getStats(d.pool);
+        const card = (n: number | string, l: string, href?: string): Safe =>
+          html`<div class="card">
+            <div class="n">${href ? html`<a href="${href}">${n}</a>` : n}</div>
+            <div class="l">${l}</div>
+          </div>`;
+        return page(
+          'Dashboard',
+          { actor, csrf, nav: 'dash' },
+          html`<h1>Dashboard</h1>
+            <div class="cards">
+              ${card(s.eventsLastHour, 'events · last hour', '/ui/events')}
+              ${card(s.eventsLast24h, 'events · 24h', '/ui/events')}
+              ${card(s.jobs.pending + s.jobs.retrying, 'queued deliveries')}
+              ${card(s.jobs.in_progress, 'in flight')}
+              ${card(s.dlqSize, 'dead-letter queue', '/ui/dlq')}
+              ${card(s.oldestDueJobAgeSec === null ? '—' : `${s.oldestDueJobAgeSec}s`, 'oldest due job')}
+              ${card(s.openCircuits, 'open circuits', '/ui/endpoints')}
+              ${card(s.rejectedLast24h, 'rejected · 24h')}
+              ${card(s.openGaps, 'missing webhooks (gaps)')}
+              ${card(s.openViolations, 'open invariant violations')}
+            </div>`,
+        );
+      }),
+    );
+
+    // ── Events ──
+    ui.get(
+      '/ui/events',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const q = req.query as Record<string, string | undefined>;
+        const res = await listEvents(d.pool, {
+          endpoint: blank(q.endpoint),
+          type: blank(q.type),
+          source: blank(q.source),
+          cursor: /^[0-9a-f-]{36}$/.test(q.cursor ?? '') ? q.cursor : undefined,
+          limit: 50,
+        });
+        const keep = new URLSearchParams(
+          Object.entries({
+            endpoint: q.endpoint ?? '',
+            type: q.type ?? '',
+            source: q.source ?? '',
+          }).filter(([, v]) => v),
+        );
+        return page(
+          'Events',
+          { actor, csrf, nav: 'events' },
+          html`<h1>Events</h1>
+            <form class="row" method="get" action="/ui/events">
+              <input name="endpoint" placeholder="endpoint slug" value="${q.endpoint ?? ''}" />
+              <input name="type" placeholder="event type" value="${q.type ?? ''}" />
+              <select name="source">
+                ${['', 'webhook', 'recovered', 'internal'].map((s) => html`<option value="${s}" ${q.source === s ? raw('selected') : ''}>${s || 'any source'}</option>`)}
+              </select>
+              <button type="submit">Filter</button>
+            </form>
+            <br />
+            <table>
+              <tr>
+                <th>Received</th>
+                <th>Endpoint</th>
+                <th>Type</th>
+                <th>Source</th>
+                <th>Delivery</th>
+                <th>Dupes</th>
+                <th>Size</th>
+                <th>Id</th>
+              </tr>
+              ${res.items.map(
+                (e) =>
+                  html`<tr>
+                    <td title="${e.receivedAt}">${timeAgo(e.receivedAt)}</td>
+                    <td>${e.endpointSlug}</td>
+                    <td class="mono">${e.eventType ?? '—'}</td>
+                    <td>${pill(e.source)}</td>
+                    <td>${pill(e.deliveryState)}</td>
+                    <td>${e.duplicateCount || ''}</td>
+                    <td>${e.bodySize} B</td>
+                    <td class="mono"><a href="/ui/events/${e.id}">…${short(e.id)}</a></td>
+                  </tr>`,
+              )}
+              ${
+                res.items.length === 0
+                  ? html`<tr>
+                      <td colspan="8" class="muted">No events yet.</td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            ${res.nextCursor ? html`<p><a href="/ui/events?${keep.toString()}&cursor=${res.nextCursor}">Older →</a></p>` : ''}`,
+        );
+      }),
+    );
+
+    ui.get(
+      '/ui/events/:id',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const { id } = req.params as { id: string };
+        if (!/^[0-9a-f-]{36}$/.test(id)) throw new OpsError(404, 'not_found', 'event not found');
+        const ev = await getEvent(d.pool, id, { redactKeys: d.redactKeys });
+        const attempts = new Map<string, AttemptItem[]>();
+        for (const j of ev.jobs) attempts.set(j.id, await listAttempts(d.pool, j.id));
+        const msg = (req.query as { msg?: string }).msg;
+        const canReplay = roleAllows(actor.role, 'operator');
+        return page(
+          `Event ${short(ev.id)}`,
+          { actor, csrf, nav: 'events' },
+          html`${msg ? html`<div class="flash">${msg}</div>` : ''}
+            <h1>Event <span class="mono">${ev.id}</span></h1>
+            <div class="grid2">
+              <div class="card">
+                <dl>
+                  <dt>Endpoint</dt>
+                  <dd>${ev.endpoint.slug}</dd>
+                  <dt>Type</dt>
+                  <dd class="mono">${ev.eventType ?? '—'}</dd>
+                  <dt>Source</dt>
+                  <dd>${pill(ev.source)}</dd>
+                  <dt>Received</dt>
+                  <dd>${ev.receivedAt} (${timeAgo(ev.receivedAt)})</dd>
+                  <dt>Dedupe key</dt>
+                  <dd class="mono">${ev.dedupeKey}</dd>
+                  <dt>Provider id</dt>
+                  <dd class="mono">${ev.providerEventId ?? '—'}</dd>
+                  <dt>Duplicates</dt>
+                  <dd>${ev.duplicateCount}</dd>
+                  <dt>From</dt>
+                  <dd class="mono">${ev.remoteIp ?? '—'}</dd>
+                  <dt>Body</dt>
+                  <dd>
+                    ${ev.bodySize} bytes · sha256
+                    <span class="mono">${ev.bodySha256.slice(0, 16)}…</span>
+                  </dd>
+                </dl>
+              </div>
+              ${
+                canReplay
+                  ? html`<div class="card">
+                      <h2 style="margin-top:0">Replay</h2>
+                      <form method="post" action="/ui/events/${ev.id}/replay">
+                        <input type="hidden" name="_csrf" value="${csrf}" />
+                        <p class="muted">
+                          Re-sends the exact original bytes, signed with the destination’s secret.
+                        </p>
+                        <div class="row">
+                          <input
+                            name="targetUrl"
+                            placeholder="optional: custom URL, e.g. http://localhost:3000/hooks"
+                            style="flex:1"
+                          />
+                          <button class="primary" type="submit">Replay</button>
+                        </div>
+                        <p class="muted">
+                          Leave empty to replay to the configured destination. Private/localhost
+                          URLs need an admin and ALLOW_PRIVATE_REPLAY=true.
+                        </p>
+                      </form>
+                    </div>`
+                  : ''
+              }
+            </div>
+            <h2>Deliveries</h2>
+            ${ev.jobs.length === 0 ? html`<p class="muted">No destinations configured for this endpoint.</p>` : ''}
+            ${ev.jobs.map(
+              (j) =>
+                html`<div class="card" style="margin-bottom:12px">
+                  <div class="row">
+                    <strong>${j.kind}</strong> → ${j.destinationName ?? '—'}
+                    ${j.targetUrl ? html`<span class="mono">(${j.targetUrl})</span>` : ''}
+                    ${pill(j.state)}
+                    <span class="muted"
+                      >attempts ${j.attemptCount}/${j.maxAttempts} · by ${j.createdBy}</span
+                    >
+                    ${j.state === 'retrying' ? html`<span class="muted">next ${timeAgo(j.nextAttemptAt)}</span>` : ''}
+                  </div>
+                  ${j.lastError ? html`<p class="muted">last error: ${j.lastError}</p>` : ''}
+                  <table>
+                    <tr>
+                      <th>#</th>
+                      <th>Started</th>
+                      <th>Outcome</th>
+                      <th>Status</th>
+                      <th>Duration</th>
+                      <th>Target / IP</th>
+                      <th>Response</th>
+                    </tr>
+                    ${(attempts.get(j.id) ?? []).map(
+                      (a) =>
+                        html`<tr>
+                          <td>${a.attemptNo}</td>
+                          <td title="${a.startedAt}">${timeAgo(a.startedAt)}</td>
+                          <td>${pill(a.outcome)}</td>
+                          <td>${a.statusCode ?? '—'}</td>
+                          <td>${a.durationMs ?? '—'} ms</td>
+                          <td class="mono">
+                            ${a.targetUrl}<br /><span class="muted">${a.resolvedIp ?? ''}</span>
+                          </td>
+                          <td>
+                            <pre style="max-height:120px;margin:0">
+${a.responseSnippet ?? a.error ?? ''}</pre>
+                          </td>
+                        </tr>`,
+                    )}
+                  </table>
+                </div>`,
+            )}
+            <div class="grid2">
+              <div>
+                <h2>
+                  Body
+                  ${ev.json !== null ? html`<span class="muted">(JSON, sensitive keys redacted)</span>` : ''}
+                </h2>
+                <pre>
+${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}</pre>
+              </div>
+              <div>
+                <h2>Headers</h2>
+                <pre>${JSON.stringify(ev.headers, null, 2)}</pre>
+              </div>
+            </div>`,
+        );
+      }),
+    );
+
+    ui.post(
+      '/ui/events/:id/replay',
+      guard('operator', async (req, reply, actor) => {
+        const { id } = req.params as { id: string };
+        const target = (((req.body ?? {}) as Record<string, string>).targetUrl ?? '').trim();
+        let msg: string;
+        try {
+          const r = await replayEvent(
+            d.pool,
+            { eventId: id, targetUrl: target || undefined, actor },
+            d,
+          );
+          msg = `Replay queued (job …${short(r.jobId)}).`;
+        } catch (err) {
+          if (!(err instanceof OpsError)) throw err;
+          msg = `Replay refused: ${err.message}`;
+        }
+        await reply.redirect(`/ui/events/${encodeURIComponent(id)}?msg=${encodeURIComponent(msg)}`);
+        return undefined;
+      }),
+    );
+
+    // ── DLQ ──
+    ui.get(
+      '/ui/dlq',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const q = req.query as { msg?: string; cursor?: string };
+        const res = await listJobs(d.pool, {
+          state: 'dead',
+          cursor: /^[0-9a-f-]{36}$/.test(q.cursor ?? '') ? q.cursor : undefined,
+          limit: 50,
+        });
+        const canRetry = roleAllows(actor.role, 'operator');
+        return page(
+          'Dead-letter queue',
+          { actor, csrf, nav: 'dlq' },
+          html`${q.msg ? html`<div class="flash">${q.msg}</div>` : ''}
+            <div class="row">
+              <h1 style="flex:1">Dead-letter queue</h1>
+              ${
+                canRetry && res.items.length > 0
+                  ? html`<form method="post" action="/ui/dlq/retry-all" class="inline">
+                      <input type="hidden" name="_csrf" value="${csrf}" />
+                      <button class="primary" type="submit">Retry up to 100</button>
+                    </form>`
+                  : ''
+              }
+            </div>
+            <table>
+              <tr>
+                <th>Failed</th>
+                <th>Endpoint</th>
+                <th>Type</th>
+                <th>Destination</th>
+                <th>Attempts</th>
+                <th>Last error</th>
+                <th></th>
+              </tr>
+              ${res.items.map(
+                (j) =>
+                  html`<tr>
+                    <td>${timeAgo(j.updatedAt)}</td>
+                    <td>${j.endpointSlug}</td>
+                    <td class="mono">
+                      <a href="/ui/events/${j.eventId}">${j.eventType ?? '…' + short(j.eventId)}</a>
+                    </td>
+                    <td>${j.destinationName ?? '—'}</td>
+                    <td>${j.attemptCount}</td>
+                    <td class="muted">${j.lastError ?? ''}</td>
+                    <td>
+                      ${canRetry ? html`<form method="post" action="/ui/jobs/${j.id}/retry" class="inline"><input type="hidden" name="_csrf" value="${csrf}" /><button type="submit">Retry</button></form>` : ''}
+                    </td>
+                  </tr>`,
+              )}
+              ${
+                res.items.length === 0
+                  ? html`<tr>
+                      <td colspan="7" class="muted">Empty. Nothing is stuck.</td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            ${res.nextCursor ? html`<p><a href="/ui/dlq?cursor=${res.nextCursor}">Older →</a></p>` : ''}`,
+        );
+      }),
+    );
+
+    ui.post(
+      '/ui/jobs/:id/retry',
+      guard('operator', async (req, reply, actor) => {
+        const { id } = req.params as { id: string };
+        await retryDeadJob(d.pool, id, actor);
+        await reply.redirect(`/ui/dlq?msg=${encodeURIComponent('Job requeued.')}`);
+        return undefined;
+      }),
+    );
+
+    ui.post(
+      '/ui/dlq/retry-all',
+      guard('operator', async (_req, reply, actor) => {
+        const r = await bulkRetryDead(d.pool, { limit: 100 }, actor);
+        await reply.redirect(`/ui/dlq?msg=${encodeURIComponent(`${r.retried} jobs requeued.`)}`);
+        return undefined;
+      }),
+    );
+
+    // ── Endpoints ──
+    ui.get(
+      '/ui/endpoints',
+      guard('viewer', async (_req, _reply, actor, csrf) => {
+        const eps = await listEndpoints(d.pool);
+        const isAdmin = roleAllows(actor.role, 'admin');
+        return page(
+          'Endpoints',
+          { actor, csrf, nav: 'endpoints' },
+          html`<h1>Endpoints</h1>
+            <p class="muted">
+              Create endpoints and destinations with the CLI or API (secrets are shown once there).
+            </p>
+            ${eps.map(
+              (e) =>
+                html`<div class="card" style="margin-bottom:12px">
+                  <div class="row">
+                    <strong>${e.name}</strong>
+                    <span class="mono">POST /in/${e.slug}</span> ${pill(e.status)}
+                    <span class="muted"
+                      >${e.provider} · dedupe ${e.dedupeStrategy} · max ${e.maxBodyBytes} B ·
+                      ${e.secretCount} secret(s)</span
+                    >
+                    ${
+                      isAdmin
+                        ? html`<form
+                            method="post"
+                            action="/ui/endpoints/${e.id}/status"
+                            class="inline"
+                          >
+                            <input type="hidden" name="_csrf" value="${csrf}" />
+                            <input
+                              type="hidden"
+                              name="status"
+                              value="${e.status === 'active' ? 'paused' : 'active'}"
+                            />
+                            <button type="submit">
+                              ${e.status === 'active' ? 'Pause' : 'Resume'}
+                            </button>
+                          </form>`
+                        : ''
+                    }
+                  </div>
+                  <table>
+                    <tr>
+                      <th>Destination</th>
+                      <th>URL</th>
+                      <th>Circuit</th>
+                      <th>Failures</th>
+                      <th>Policy</th>
+                    </tr>
+                    ${e.destinations.map(
+                      (x) =>
+                        html`<tr>
+                          <td>${x.name} ${x.enabled ? '' : pill('disabled')}</td>
+                          <td class="mono">${x.url}</td>
+                          <td>${pill(x.circuitState)}</td>
+                          <td>${x.consecutiveFailures}</td>
+                          <td class="muted">
+                            ${x.maxAttempts} attempts · ${x.timeoutMs} ms timeout · ${x.maxInFlight}
+                            in flight${x.allowPrivateNetwork ? ' · private network allowed' : ''}
+                          </td>
+                        </tr>`,
+                    )}
+                    ${
+                      e.destinations.length === 0
+                        ? html`<tr>
+                            <td colspan="5" class="muted">
+                              No destinations: events are stored but not delivered.
+                            </td>
+                          </tr>`
+                        : ''
+                    }
+                  </table>
+                </div>`,
+            )}
+            ${eps.length === 0 ? html`<p>No endpoints yet. <code>hookwarden endpoint create --slug razorpay-live --provider razorpay --secret-env RZP_WEBHOOK_SECRET</code></p>` : ''}`,
+        );
+      }),
+    );
+
+    ui.post(
+      '/ui/endpoints/:id/status',
+      guard('admin', async (req, reply, actor) => {
+        const { id } = req.params as { id: string };
+        const status = ((req.body ?? {}) as Record<string, string>).status;
+        if (status !== 'active' && status !== 'paused')
+          throw new OpsError(400, 'bad_request', 'invalid status');
+        await updateEndpoint(d.pool, id, { status });
+        await audit(
+          d.pool,
+          actor,
+          'endpoint.update',
+          { type: 'endpoint', id },
+          { status, via: 'ui' },
+        );
+        await reply.redirect('/ui/endpoints');
+        return undefined;
+      }),
+    );
+
+    // ── Audit ──
+    ui.get(
+      '/ui/audit',
+      guard('admin', async (_req, _reply, actor, csrf) => {
+        const items = await listAudit(d.pool, { limit: 200 });
+        return page(
+          'Audit log',
+          { actor, csrf, nav: 'audit' },
+          html`<h1>Audit log</h1>
+            <table>
+              <tr>
+                <th>When</th>
+                <th>Actor</th>
+                <th>Action</th>
+                <th>Target</th>
+                <th>Details</th>
+                <th>IP</th>
+              </tr>
+              ${items.map(
+                (a) =>
+                  html`<tr>
+                    <td title="${a.at}">${timeAgo(a.at)}</td>
+                    <td>${a.actor}</td>
+                    <td class="mono">${a.action}</td>
+                    <td class="mono">
+                      ${a.target_type}${a.target_id ? ` …${a.target_id.slice(-12)}` : ''}
+                    </td>
+                    <td class="mono muted">${JSON.stringify(a.details)}</td>
+                    <td class="mono">${a.ip ?? ''}</td>
+                  </tr>`,
+              )}
+            </table>`,
+        );
+      }),
+    );
+    done();
+  });
+}
+
+function page(
+  title: string,
+  ctx: { actor: UiActor; csrf: string; nav: string } | null,
+  body: Safe,
+): Safe {
+  const link = (href: string, key: string, label: string): Safe =>
+    html`<a href="${href}" class="${ctx?.nav === key ? 'on' : ''}">${label}</a>`;
+  return html`<!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1" />
+        <title>${title} · Hookwarden</title>
+        <link rel="stylesheet" href="/ui/static/app.css" />
+      </head>
+      <body>
+        ${
+          ctx
+            ? html`<header>
+                <div class="brand">Hookwarden<small>invariants as code</small></div>
+                <nav>
+                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
+                </nav>
+                <span class="muted">${ctx.actor.name} · ${ctx.actor.role}</span>
+                <form method="post" action="/ui/logout">
+                  <input type="hidden" name="_csrf" value="${ctx.csrf}" /><button type="submit">
+                    Sign out
+                  </button>
+                </form>
+              </header>`
+            : ''
+        }
+        <main>${body}</main>
+      </body>
+    </html>`;
+}

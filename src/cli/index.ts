@@ -19,6 +19,16 @@ import {
   rotateEndpointSecret,
 } from '../endpoints/repo.ts';
 import { providerNames } from '../ingest/providers/index.ts';
+import type { Actor } from '../ops/audit.ts';
+import { getEvent, listEvents, replayEvent } from '../ops/events.ts';
+import { bulkRetryDead, listAttempts, listJobs, retryDeadJob } from '../ops/jobs.ts';
+import { parseRedactKeys } from '../ops/redact.ts';
+
+/** The CLI runs with direct database access, i.e. with admin rights; actions are audited as "cli". */
+const CLI_ACTOR: Actor = {
+  name: `cli:${process.env.USER ?? process.env.USERNAME ?? 'unknown'}`,
+  role: 'admin',
+};
 
 async function withPool<T>(fn: (pool: Pool, config: Config) => Promise<T>): Promise<T> {
   const config = loadConfig();
@@ -240,6 +250,110 @@ token
       console.log(
         (await revokeToken(pool, opts.name)) ? 'revoked' : 'no active token with that name',
       );
+    });
+  });
+
+const events = program.command('events').description('inspect captured events');
+
+events
+  .command('list')
+  .option('--endpoint <slug>')
+  .option('--type <eventType>')
+  .option('--limit <n>', 'max rows', (v) => Number(v), 20)
+  .action(async (opts: { endpoint?: string; type?: string; limit: number }) => {
+    await withPool(async (pool) => {
+      const res = await listEvents(pool, {
+        endpoint: opts.endpoint,
+        type: opts.type,
+        limit: opts.limit,
+      });
+      for (const e of res.items) {
+        console.log(
+          `${e.id}  ${e.receivedAt.toISOString()}  ${e.endpointSlug}  ${e.eventType ?? '-'}  ${e.source}  ${e.deliveryState}`,
+        );
+      }
+      if (res.items.length === 0) console.log('no events');
+    });
+  });
+
+events
+  .command('show <id>')
+  .description('show an event with redacted body and delivery history')
+  .action(async (id: string) => {
+    await withPool(async (pool, config) => {
+      const ev = await getEvent(pool, id, { redactKeys: parseRedactKeys(config.REDACT_KEYS) });
+      console.log(JSON.stringify({ ...ev, jobs: undefined }, null, 2));
+      for (const j of ev.jobs) {
+        console.log(`
+job ${j.id} ${j.kind} -> ${j.destinationName ?? '-'} ${j.targetUrl ?? ''} [${j.state}] ${j.attemptCount}/${j.maxAttempts}`);
+        for (const a of await listAttempts(pool, j.id)) {
+          console.log(
+            `  #${a.attemptNo} ${a.startedAt.toISOString()} ${a.outcome} ${a.statusCode ?? ''} ${a.durationMs ?? ''}ms ${a.error ?? ''}`,
+          );
+        }
+      }
+    });
+  });
+
+program
+  .command('replay <eventId>')
+  .description(
+    'replay an event to its destination, or to --to <url> (e.g. http://localhost:3000/webhook)',
+  )
+  .option('--to <url>', 'custom target URL')
+  .option('--destination <id>', 'destination id (signing secret + headers)')
+  .action(async (eventId: string, opts: { to?: string; destination?: string }) => {
+    await withPool(async (pool, config) => {
+      const r = await replayEvent(
+        pool,
+        { eventId, targetUrl: opts.to, destinationId: opts.destination, actor: CLI_ACTOR },
+        {
+          allowPrivateReplay: config.ALLOW_PRIVATE_REPLAY,
+          allowHttp: config.ALLOW_HTTP_DESTINATIONS,
+        },
+      );
+      console.log(`replay queued: job ${r.jobId} (a running worker will deliver it)`);
+    });
+  });
+
+const dlq = program.command('dlq').description('dead-letter queue');
+
+dlq
+  .command('list')
+  .option('--endpoint <slug>')
+  .option('--limit <n>', 'max rows', (v) => Number(v), 50)
+  .action(async (opts: { endpoint?: string; limit: number }) => {
+    await withPool(async (pool) => {
+      const res = await listJobs(pool, {
+        state: 'dead',
+        endpoint: opts.endpoint,
+        limit: opts.limit,
+      });
+      for (const j of res.items) {
+        console.log(
+          `${j.id}  event ${j.eventId}  ${j.endpointSlug}  ${j.eventType ?? '-'}  attempts ${j.attemptCount}  ${j.lastError ?? ''}`,
+        );
+      }
+      if (res.items.length === 0) console.log('DLQ is empty');
+    });
+  });
+
+dlq
+  .command('retry [jobId]')
+  .description('requeue one dead job, or --all (optionally --endpoint)')
+  .option('--all', 'requeue all dead jobs (max 1000)')
+  .option('--endpoint <slug>')
+  .action(async (jobId: string | undefined, opts: { all?: boolean; endpoint?: string }) => {
+    await withPool(async (pool) => {
+      if (jobId) {
+        await retryDeadJob(pool, jobId, CLI_ACTOR);
+        console.log('requeued');
+      } else if (opts.all) {
+        const r = await bulkRetryDead(pool, { endpoint: opts.endpoint, limit: 1000 }, CLI_ACTOR);
+        console.log(`requeued ${r.retried} jobs`);
+      } else {
+        throw new Error('give a job id or --all');
+      }
     });
   });
 

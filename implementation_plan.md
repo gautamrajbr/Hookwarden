@@ -1017,13 +1017,13 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** E1–E3 scenarios pass in integration form.
 
 ### M3 — Operator API, UI, CLI, auth, audit
-- [ ] Token auth, RBAC middleware, audit log
-- [ ] REST routes §11 for endpoints/destinations/events/jobs/replay/retry/tokens/audit/stats
-- [ ] OpenAPI generation (`/docs`), problem+json errors
-- [ ] UI: login, dashboard, events, event detail, DLQ, settings, audit (CSP, CSRF)
-- [ ] Replay to configured destination or custom URL (private URL gated)
-- [ ] CLI: events, replay, dlq, token list/revoke
-- [ ] Tests: RBAC table, replay flow, E4
+- [x] Token auth, RBAC middleware, audit log
+- [x] REST routes §11 for endpoints/destinations/events/jobs/replay/retry/tokens/audit/stats
+- [x] OpenAPI 3.1 generated from zod schemas (`/api/v1/openapi.json`), problem+json errors
+- [x] UI: login, dashboard, events, event detail, DLQ, settings, audit (CSP, CSRF)
+- [x] Replay to configured destination or custom URL (private URL gated)
+- [x] CLI: events, replay, dlq, token list/revoke
+- [x] Tests: RBAC table, replay flow, E4
 - **Done when:** operator can find a DLQ event in UI, replay to `http://localhost:4000`, see attempt history.
 
 ### M4 — Gap detector
