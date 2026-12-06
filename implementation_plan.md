@@ -1069,12 +1069,13 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** sandbox Grafana shows live ingest/delivery/violations; Jaeger shows ingest→deliver trace. (Trace linkage proven in tests; visual check needs the Docker sandbox in M8/M9.)
 
 ### M8 — Sandbox & full E2E suite
-- [ ] `docker-compose.sandbox.yml` and no-Docker `npm run sandbox`
-- [ ] Scenario runner E1–E12 with readable report output
-- [ ] `npm run demo`: one command, prints URLs and a guided scenario
-- [ ] Retention task (batched deletes) + tests
-- [ ] Load benchmark script + recorded results in `docs/benchmarks.md`
-- **Done when:** `npm run test:e2e` passes all 12 scenarios in CI.
+- [x] `docker-compose.sandbox.yml` (Postgres, Prometheus with alert rules, provisioned Grafana, Jaeger) and no-Docker `npm run sandbox` (embedded Postgres, live traffic, printed chaos commands). Compose file written but not run here (no Docker on the dev machine).
+- [x] Shared `sandbox/world.ts`: Hookwarden + mock PSP + mock shop (Standard Webhooks receiver, checkpoints, crash knobs, remediation endpoint) + flaky mock 3PL
+- [x] Scenario runner E1–E12 (`npm run test:e2e`, verbose report; `test/e2e/*.e2e.test.ts`, 15 tests)
+- [x] `npm run demo`: guided five-chapter story on a simulated clock, prints URLs + token, UI stays up
+- [x] Retention task (batched deletes, keeps DLQ/undelivered/active, migration 0007 FK indexes) + tests
+- [x] Load benchmark script (`npm run bench`) + recorded results in `docs/benchmarks.md`
+- **Done when:** `npm run test:e2e` passes all 12 scenarios in CI. (Passes locally; added to CI workflow.)
 
 ### M9 — Deployment
 - [ ] Production Dockerfile (non-root, distroless), compose for prod
@@ -1111,7 +1112,7 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - [ ] Read-only toward host DB and PSP; fixes only via approved signed remediation
 - [ ] Metrics, traces, health/readiness, alert rules, runbooks
 - [ ] Graceful shutdown, migrations with lock, zero-downtime upgrade notes
-- [ ] Retention jobs; documented capacity numbers from real benchmark
+- [x] Retention jobs; documented capacity numbers from real benchmark
 - [ ] CI: typecheck, lint, unit, integration, e2e, CodeQL, Trivy all green; coverage ≥ 85 % on core
 - [ ] Multi-arch image released; OCI Terraform validates
 

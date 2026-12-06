@@ -48,6 +48,13 @@ const envSchema = z.object({
   ALLOW_PRIVATE_PROBES: bool.default(false),
   /** Remediations need approval by someone other than the proposer. */
   REQUIRE_TWO_PERSON_APPROVAL: bool.default(true),
+  /**
+   * Delivered events older than this are purged (DLQ and undelivered events are kept). Must stay
+   * above the longest gap-detector lookback (7 days) so dedupe still sees what it compares against.
+   */
+  RETENTION_EVENTS_DAYS: z.coerce.number().int().min(8).default(30),
+  /** Finished flow instances (evidence, violations), checkpoints and resolved alerts. */
+  RETENTION_EVIDENCE_DAYS: z.coerce.number().int().min(8).default(90),
   /** Reminder interval for alerts that stay open. */
   ALERT_REPEAT_HOURS: z.coerce.number().min(0.25).max(168).default(6),
   /** Base URL of the UI, used for links in alerts (e.g. https://hookwarden.example.com). */
