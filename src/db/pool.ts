@@ -33,3 +33,10 @@ export function createPool(opts: PoolOptions): pg.Pool {
   });
   return pool;
 }
+
+/** First row of a result that must exist (e.g. INSERT ... RETURNING). Throws instead of returning undefined. */
+export function firstRow<T>(rows: T[]): T {
+  const row = rows[0];
+  if (row === undefined) throw new Error('query returned no rows');
+  return row;
+}

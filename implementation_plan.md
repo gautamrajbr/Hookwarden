@@ -995,14 +995,14 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** `npm run db:dev && npm run migrate && npm test` green locally and in CI.
 
 ### M1 — Ingest & vault
-- [ ] Raw-body parser + per-endpoint body limit
-- [ ] Signature providers: razorpay, github, stripe, standard_webhooks, generic_hmac (+ rotation)
-- [ ] Dedupe strategies; upsert with `xmax = 0` trick
-- [ ] Transactional event + jobs insert, NOTIFY, 202/200/401/404/410/413/503 mapping
-- [ ] `rejected_requests` (rate-limited), per-IP rate limit
-- [ ] Secret box (AES-256-GCM) + local KeyProvider
-- [ ] CLI: `endpoint create`, `destination add`, `token create`
-- [ ] Tests: §13.2 HMAC/dedupe/secret box, §13.3 ingest + atomicity
+- [x] Raw-body parser + per-endpoint body limit
+- [x] Signature providers: razorpay, github, stripe, standard_webhooks, generic_hmac (+ rotation)
+- [x] Dedupe strategies; upsert with `xmax = 0` trick
+- [x] Transactional event + jobs insert, NOTIFY, 202/200/401/404/410/413/503 mapping
+- [x] `rejected_requests` (rate-limited), per-IP rate limit
+- [x] Secret box (AES-256-GCM) + local KeyProvider
+- [x] CLI: `endpoint create`, `destination add`, `token create`
+- [x] Tests: §13.2 HMAC/dedupe/secret box, §13.3 ingest + atomicity
 - **Done when:** signed curl → 202, duplicate → 200, tampered → 401, DB down → 503 (tests prove).
 
 ### M2 — Delivery engine

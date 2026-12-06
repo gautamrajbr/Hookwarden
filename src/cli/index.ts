@@ -1,10 +1,26 @@
 #!/usr/bin/env node
-import { Command } from 'commander';
-import { loadConfig } from '../config/index.ts';
+import { Command, Option } from 'commander';
+import { randomBytes } from 'node:crypto';
+import {
+  createToken,
+  listTokens,
+  revokeToken,
+  tokenRoles,
+  type TokenRole,
+} from '../auth/tokens.ts';
+import { loadConfig, type Config } from '../config/index.ts';
+import { LocalKeyProvider, SecretBox } from '../crypto/secretbox.ts';
 import { migrate } from '../db/migrate.ts';
 import { createPool, type Pool } from '../db/pool.ts';
+import {
+  createDestination,
+  createEndpoint,
+  findEndpointBySlug,
+  rotateEndpointSecret,
+} from '../endpoints/repo.ts';
+import { providerNames } from '../ingest/providers/index.ts';
 
-async function withPool<T>(fn: (pool: Pool) => Promise<T>): Promise<T> {
+async function withPool<T>(fn: (pool: Pool, config: Config) => Promise<T>): Promise<T> {
   const config = loadConfig();
   const pool = createPool({
     connectionString: config.DATABASE_URL,
@@ -13,10 +29,31 @@ async function withPool<T>(fn: (pool: Pool) => Promise<T>): Promise<T> {
     applicationName: 'hookwarden-cli',
   });
   try {
-    return await fn(pool);
+    return await fn(pool, config);
   } finally {
     await pool.end();
   }
+}
+
+function secretBox(config: Config): SecretBox {
+  if (!config.HOOKWARDEN_MASTER_KEY) throw new Error('HOOKWARDEN_MASTER_KEY is required');
+  return new SecretBox(
+    LocalKeyProvider.fromBase64(
+      config.HOOKWARDEN_MASTER_KEY,
+      config.HOOKWARDEN_MASTER_KEY_PREVIOUS,
+    ),
+  );
+}
+
+/** Secrets never come from argv (visible in process lists / shell history): env var or generated. */
+function readSecret(opts: { secretEnv?: string; generateSecret?: boolean }): string | undefined {
+  if (opts.secretEnv) {
+    const v = process.env[opts.secretEnv];
+    if (!v) throw new Error(`environment variable ${opts.secretEnv} is empty or not set`);
+    return v;
+  }
+  if (opts.generateSecret) return randomBytes(32).toString('base64url');
+  return undefined;
 }
 
 const program = new Command()
@@ -37,6 +74,168 @@ program
       for (const m of result.applied)
         console.log(`${verb}: ${String(m.version).padStart(4, '0')}_${m.name}`);
     }
+  });
+
+const endpoint = program.command('endpoint').description('manage inbound endpoints');
+
+endpoint
+  .command('create')
+  .description('create an inbound webhook endpoint (POST /in/<slug>)')
+  .requiredOption('--slug <slug>', 'URL slug, e.g. razorpay-live')
+  .addOption(
+    new Option('--provider <provider>', 'signature scheme')
+      .choices(providerNames)
+      .makeOptionMandatory(),
+  )
+  .option('--name <name>', 'display name')
+  .option('--secret-env <VAR>', 'read the provider signing secret from this environment variable')
+  .option('--generate-secret', 'generate a random signing secret and print it once')
+  .addOption(
+    new Option('--dedupe <strategy>', 'dedupe strategy').choices([
+      'provider',
+      'natural_key',
+      'payload_hash',
+    ]),
+  )
+  .option('--max-body <bytes>', 'max payload size in bytes', (v) => Number(v))
+  .option('--signature-config <json>', 'JSON signature config (generic_hmac)')
+  .action(
+    async (opts: {
+      slug: string;
+      provider: (typeof providerNames)[number];
+      name?: string;
+      secretEnv?: string;
+      generateSecret?: boolean;
+      dedupe?: 'provider' | 'natural_key' | 'payload_hash';
+      maxBody?: number;
+      signatureConfig?: string;
+    }) => {
+      const secret = readSecret(opts);
+      await withPool(async (pool, config) => {
+        const ep = await createEndpoint(
+          pool,
+          secretBox(config),
+          {
+            slug: opts.slug,
+            name: opts.name ?? opts.slug,
+            provider: opts.provider,
+            ...(secret !== undefined && { secret }),
+            ...(opts.dedupe && { dedupeStrategy: opts.dedupe }),
+            ...(opts.maxBody !== undefined && { maxBodyBytes: opts.maxBody }),
+            ...(opts.signatureConfig && {
+              signatureConfig: JSON.parse(opts.signatureConfig) as Record<string, unknown>,
+            }),
+          },
+          { allowUnsigned: config.ALLOW_UNSIGNED_ENDPOINTS },
+        );
+        console.log(`endpoint created: ${ep.slug} (${ep.provider}, dedupe=${ep.dedupeStrategy})`);
+        console.log(`  ingest URL path: /in/${ep.slug}`);
+        if (opts.generateSecret && secret) console.log(`  signing secret (shown once): ${secret}`);
+      });
+    },
+  );
+
+endpoint
+  .command('rotate-secret')
+  .description('add a new signing secret; the previous one stays valid until the next rotation')
+  .requiredOption('--slug <slug>')
+  .option('--secret-env <VAR>')
+  .option('--generate-secret')
+  .action(async (opts: { slug: string; secretEnv?: string; generateSecret?: boolean }) => {
+    const secret = readSecret(opts);
+    if (!secret) throw new Error('use --secret-env or --generate-secret');
+    await withPool(async (pool, config) => {
+      const box = secretBox(config);
+      const ep = await findEndpointBySlug(pool, box, opts.slug);
+      if (!ep) throw new Error(`endpoint ${opts.slug} not found`);
+      await rotateEndpointSecret(pool, box, ep.id, secret);
+      console.log(`secret rotated for ${opts.slug}`);
+      if (opts.generateSecret) console.log(`  new signing secret (shown once): ${secret}`);
+    });
+  });
+
+program
+  .command('destination')
+  .description('manage delivery destinations')
+  .command('add')
+  .description('add a destination that receives events from an endpoint')
+  .requiredOption('--endpoint <slug>')
+  .requiredOption('--url <url>')
+  .option('--name <name>', 'destination name', 'default')
+  .option(
+    '--forward-header <header...>',
+    'original headers to pass through, e.g. x-razorpay-signature',
+  )
+  .option('--max-attempts <n>', 'max delivery attempts', (v) => Number(v))
+  .option('--timeout-ms <ms>', 'request timeout', (v) => Number(v))
+  .option('--allow-private-network', 'allow private/loopback targets (development only)')
+  .action(
+    async (opts: {
+      endpoint: string;
+      url: string;
+      name: string;
+      forwardHeader?: string[];
+      maxAttempts?: number;
+      timeoutMs?: number;
+      allowPrivateNetwork?: boolean;
+    }) => {
+      await withPool(async (pool, config) => {
+        const box = secretBox(config);
+        const ep = await findEndpointBySlug(pool, box, opts.endpoint);
+        if (!ep) throw new Error(`endpoint ${opts.endpoint} not found`);
+        const { destination, outboundSecret } = await createDestination(pool, box, {
+          endpointId: ep.id,
+          name: opts.name,
+          url: opts.url,
+          ...(opts.forwardHeader && { forwardHeaders: opts.forwardHeader }),
+          ...(opts.maxAttempts !== undefined && { maxAttempts: opts.maxAttempts }),
+          ...(opts.timeoutMs !== undefined && { timeoutMs: opts.timeoutMs }),
+          ...(opts.allowPrivateNetwork && { allowPrivateNetwork: true }),
+        });
+        console.log(`destination added: ${destination.name} → ${destination.url}`);
+        console.log(`  outbound signing secret (Standard Webhooks, shown once): ${outboundSecret}`);
+      });
+    },
+  );
+
+const token = program.command('token').description('manage operator API tokens');
+
+token
+  .command('create')
+  .requiredOption('--name <name>')
+  .addOption(new Option('--role <role>').choices(tokenRoles).makeOptionMandatory())
+  .action(async (opts: { name: string; role: TokenRole }) => {
+    await withPool(async (pool) => {
+      const { token: t } = await createToken(pool, {
+        name: opts.name,
+        role: opts.role,
+        createdBy: 'cli',
+      });
+      console.log(`token created for ${opts.name} (${opts.role}). Shown once, store it safely:`);
+      console.log(t);
+    });
+  });
+
+token.command('list').action(async () => {
+  await withPool(async (pool) => {
+    for (const t of await listTokens(pool)) {
+      const state = t.revoked_at ? 'revoked' : 'active';
+      console.log(
+        `${t.name}\t${t.role}\t${state}\tlast used: ${t.last_used_at?.toISOString() ?? 'never'}`,
+      );
+    }
+  });
+});
+
+token
+  .command('revoke')
+  .requiredOption('--name <name>')
+  .action(async (opts: { name: string }) => {
+    await withPool(async (pool) => {
+      console.log(
+        (await revokeToken(pool, opts.name)) ? 'revoked' : 'no active token with that name',
+      );
+    });
   });
 
 program.parseAsync().catch((err: unknown) => {

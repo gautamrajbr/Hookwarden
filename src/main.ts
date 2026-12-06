@@ -1,5 +1,6 @@
 import { buildServer } from './api/server.ts';
 import { ConfigError, loadConfig } from './config/index.ts';
+import { LocalKeyProvider, SecretBox } from './crypto/secretbox.ts';
 import { createPool } from './db/pool.ts';
 import { createLogger } from './observability/logger.ts';
 
@@ -32,7 +33,30 @@ async function main(): Promise<void> {
     logger,
   });
 
-  const app = buildServer({ pool, logger, trustProxyHops: config.TRUST_PROXY_HOPS });
+  const serveIngest = config.HOOKWARDEN_ROLE === 'api' || config.HOOKWARDEN_ROLE === 'all';
+  if (!config.HOOKWARDEN_MASTER_KEY) {
+    process.stderr.write('HOOKWARDEN_MASTER_KEY is required (32 bytes, base64)\n');
+    process.exit(2);
+  }
+  const box = new SecretBox(
+    LocalKeyProvider.fromBase64(
+      config.HOOKWARDEN_MASTER_KEY,
+      config.HOOKWARDEN_MASTER_KEY_PREVIOUS,
+    ),
+  );
+
+  const app = buildServer({
+    pool,
+    logger,
+    trustProxyHops: config.TRUST_PROXY_HOPS,
+    ...(serveIngest && {
+      ingest: {
+        box,
+        allowUnsigned: config.ALLOW_UNSIGNED_ENDPOINTS,
+        rateLimitPerMin: config.INGEST_RATE_LIMIT_PER_MIN,
+      },
+    }),
+  });
   const stoppers: (() => Promise<void>)[] = [];
 
   await app.listen({ host: config.HOST, port: config.PORT });

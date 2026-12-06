@@ -19,6 +19,18 @@ const envSchema = z.object({
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   HOOKWARDEN_MASTER_KEY: base64Key32.optional(),
+  /** Comma-separated previous master keys, still accepted for decryption during rotation. */
+  HOOKWARDEN_MASTER_KEY_PREVIOUS: z
+    .string()
+    .default('')
+    .transform((v) =>
+      v
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    )
+    .pipe(z.array(base64Key32)),
+  INGEST_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(3000),
   SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(30_000),
   ALLOW_PRIVATE_REPLAY: bool.default(false),
   ALLOW_HTTP_DESTINATIONS: bool.default(false),
