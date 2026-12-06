@@ -1,0 +1,55 @@
+import Fastify from 'fastify';
+import { migrationStatus } from '../db/migrate.ts';
+import type { Pool } from '../db/pool.ts';
+import type { Logger } from '../observability/logger.ts';
+
+export interface ServerDeps {
+  pool: Pool;
+  logger: Logger;
+  /** Extra readiness checks contributed by roles (e.g. worker loop heartbeat). */
+  readinessChecks?: Record<string, () => Promise<boolean> | boolean>;
+  migrationsDir?: string;
+  /** Trust X-Forwarded-* from this many proxy hops (0 = none). Never trust blindly: clients could spoof their IP. */
+  trustProxyHops?: number;
+}
+
+function trustProxy(hops: number): boolean | ((addr: string, hop: number) => boolean) {
+  return hops > 0 ? (_addr, hop) => hop < hops : false;
+}
+
+export function buildServer(deps: ServerDeps) {
+  const app = Fastify({
+    loggerInstance: deps.logger,
+    trustProxy: trustProxy(deps.trustProxyHops ?? 0),
+    // Global hard cap; ingest routes lower it per endpoint (§6).
+    bodyLimit: 10 * 1024 * 1024,
+    return503OnClosing: true,
+  });
+
+  app.get('/healthz', () => ({ status: 'ok' }));
+
+  app.get('/readyz', async (_req, reply) => {
+    const checks: Record<string, boolean> = { database: false, migrations: false };
+    try {
+      await deps.pool.query('select 1');
+      checks.database = true;
+      const m = await migrationStatus(deps.pool, deps.migrationsDir);
+      checks.migrations = m.current === m.expected;
+    } catch {
+      // leave failed checks as false
+    }
+    for (const [name, check] of Object.entries(deps.readinessChecks ?? {})) {
+      try {
+        checks[name] = await check();
+      } catch {
+        checks[name] = false;
+      }
+    }
+    const ok = Object.values(checks).every(Boolean);
+    return reply.code(ok ? 200 : 503).send({ status: ok ? 'ready' : 'not_ready', checks });
+  });
+
+  return app;
+}
+
+export type App = ReturnType<typeof buildServer>;

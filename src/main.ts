@@ -1,0 +1,72 @@
+import { buildServer } from './api/server.ts';
+import { ConfigError, loadConfig } from './config/index.ts';
+import { createPool } from './db/pool.ts';
+import { createLogger } from './observability/logger.ts';
+
+/**
+ * Process entry point. One image, several roles (HOOKWARDEN_ROLE):
+ *  - api:       ingest + operator API + UI (stateless, scale horizontally)
+ *  - worker:    delivery engine (M2)
+ *  - scheduler: gap detector, invariant engine, retention (M4/M5)
+ *  - all:       everything in one process (small installs, dev)
+ * Every role serves /healthz and /readyz so orchestrators can probe it.
+ */
+async function main(): Promise<void> {
+  let config;
+  try {
+    config = loadConfig();
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      process.stderr.write(`${err.message}\n`);
+      process.exit(2);
+    }
+    throw err;
+  }
+
+  const logger = createLogger(config.LOG_LEVEL);
+  const pool = createPool({
+    connectionString: config.DATABASE_URL,
+    max: config.DATABASE_POOL_MAX,
+    connectTimeoutMs: config.DATABASE_CONNECT_TIMEOUT_MS,
+    applicationName: `hookwarden-${config.HOOKWARDEN_ROLE}`,
+    logger,
+  });
+
+  const app = buildServer({ pool, logger, trustProxyHops: config.TRUST_PROXY_HOPS });
+  const stoppers: (() => Promise<void>)[] = [];
+
+  await app.listen({ host: config.HOST, port: config.PORT });
+  logger.info({ role: config.HOOKWARDEN_ROLE }, 'hookwarden started');
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info({ signal }, 'shutting down');
+    const force = setTimeout(() => {
+      logger.error('graceful shutdown timed out; exiting');
+      process.exit(1);
+    }, config.SHUTDOWN_GRACE_MS);
+    force.unref();
+    try {
+      // Stop background loops first (they stop claiming new work), then the HTTP server, then the pool.
+      await Promise.allSettled(stoppers.map((s) => s()));
+      await app.close();
+      await pool.end();
+      logger.info('shutdown complete');
+      process.exit(0);
+    } catch (err) {
+      logger.error({ err }, 'error during shutdown');
+      process.exit(1);
+    }
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+}
+
+main().catch((err: unknown) => {
+  process.stderr.write(
+    `fatal: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`,
+  );
+  process.exit(1);
+});
