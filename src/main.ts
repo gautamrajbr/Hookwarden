@@ -11,6 +11,8 @@ import { ProbeRunner } from './flows/probes.ts';
 import { alertsTask } from './alerts/reconcile.ts';
 import { Scheduler } from './scheduler/runner.ts';
 import { createLogger } from './observability/logger.ts';
+import { registerStateGauges, startMetricsServer } from './observability/metrics.ts';
+import { initTracing } from './observability/tracing.ts';
 
 /**
  * Process entry point. One image, several roles (HOOKWARDEN_ROLE):
@@ -33,6 +35,12 @@ async function main(): Promise<void> {
   }
 
   const logger = createLogger(config.LOG_LEVEL);
+  // Tracing first, so spans from every component are exported.
+  const stopTracing = await initTracing({
+    endpoint: config.OTEL_EXPORTER_OTLP_ENDPOINT,
+    serviceName: `${config.OTEL_SERVICE_NAME}-${config.HOOKWARDEN_ROLE}`,
+    logger,
+  });
   const pool = createPool({
     connectionString: config.DATABASE_URL,
     max: config.DATABASE_POOL_MAX,
@@ -160,6 +168,15 @@ async function main(): Promise<void> {
   }
 
   await app.listen({ host: config.HOST, port: config.PORT });
+  let metricsServer: Awaited<ReturnType<typeof startMetricsServer>> | null = null;
+  if (config.METRICS_PORT > 0) {
+    registerStateGauges(pool, logger);
+    metricsServer = await startMetricsServer({
+      host: config.METRICS_HOST,
+      port: config.METRICS_PORT,
+      logger,
+    });
+  }
   logger.info({ role: config.HOOKWARDEN_ROLE }, 'hookwarden started');
 
   let shuttingDown = false;
@@ -177,6 +194,8 @@ async function main(): Promise<void> {
       await Promise.allSettled(stoppers.map((s) => s()));
       await app.close();
       await probes?.close();
+      metricsServer?.server.close();
+      await stopTracing();
       await pool.end();
       logger.info('shutdown complete');
       process.exit(0);

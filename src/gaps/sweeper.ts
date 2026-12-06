@@ -1,3 +1,4 @@
+import { metrics } from '../observability/metrics.ts';
 import type { SecretBox } from '../crypto/secretbox.ts';
 import { sha256 } from '../crypto/hmac.ts';
 import type { Pool, PoolClient } from '../db/pool.ts';
@@ -295,7 +296,10 @@ async function processChunk(
       );
       const row = ins.rows[0];
       if (!row) return;
-      if (row.inserted) stats.newFindings++;
+      if (row.inserted) {
+        stats.newFindings++;
+        metrics.gapsDetected.inc({ connection: conn.name, event_type: e.eventType });
+      }
       if (conn.autoRecover && (await recover(client, conn, endpointId, e))) stats.recovered++;
     });
   }

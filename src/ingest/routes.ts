@@ -1,3 +1,5 @@
+import { currentTraceparent, extractContext, withSpan } from '../observability/tracing.ts';
+import { metrics } from '../observability/metrics.ts';
 import { SYSTEM_ENDPOINT_SLUG } from '../delivery/internal.ts';
 import rateLimit from '@fastify/rate-limit';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -87,6 +89,17 @@ class RejectLogLimiter {
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
 
+const INGEST_RESULTS: Record<number, string> = {
+  202: 'accepted',
+  200: 'duplicate',
+  401: 'bad_signature',
+  404: 'unknown_endpoint',
+  410: 'disabled',
+  413: 'too_large',
+  429: 'rate_limited',
+  503: 'unavailable',
+};
+
 export async function registerIngestRoutes(app: FastifyInstance, deps: IngestDeps): Promise<void> {
   const cache = new EndpointCache(deps.endpointCacheMs ?? 5000);
   const rejectLimiter = new RejectLogLimiter(20);
@@ -140,6 +153,17 @@ export async function registerIngestRoutes(app: FastifyInstance, deps: IngestDep
         req.log.warn({ err }, 'could not record rejected request');
       }
     }
+
+    scope.addHook('onResponse', (req, reply, done) => {
+      const status = reply.statusCode;
+      const result = INGEST_RESULTS[status] ?? (status >= 500 ? 'error' : 'bad_request');
+      // Label only known endpoints, so random slugs can't explode metric cardinality.
+      const endpoint = req.hwEndpoint?.slug ?? 'unknown';
+      metrics.ingestRequests.inc({ endpoint, result });
+      if (status === 202 || status === 200)
+        metrics.ingestDuration.observe({ endpoint }, reply.elapsedTime / 1000);
+      done();
+    });
 
     // Resolve the endpoint before reading the body so per-endpoint limits apply while streaming.
     scope.addHook('preParsing', async (req, _reply, payload) => {
@@ -212,21 +236,32 @@ export async function registerIngestRoutes(app: FastifyInstance, deps: IngestDep
       const meta = provider.extract(req.headers, body, json, ep.signatureConfig);
       const digest = sha256(body);
 
-      const result = await persistEvent(
-        deps.pool,
-        {
-          endpointId: ep.id,
-          dedupeKey: dedupeKey(ep.dedupeStrategy, meta, digest),
-          providerEventId: meta.providerEventId,
-          eventType: meta.eventType,
-          source: 'webhook',
-          headers: storableHeaders(req.headers),
-          body,
-          bodySha256: digest,
-          contentType,
-          remoteIp: req.ip,
-        },
-        deps.faults,
+      const result = await withSpan(
+        'ingest.persist',
+        { 'hookwarden.endpoint': ep.slug, 'hookwarden.event_type': meta.eventType ?? '' },
+        (span) =>
+          persistEvent(
+            deps.pool,
+            {
+              traceparent: currentTraceparent(),
+              endpointId: ep.id,
+              dedupeKey: dedupeKey(ep.dedupeStrategy, meta, digest),
+              providerEventId: meta.providerEventId,
+              eventType: meta.eventType,
+              source: 'webhook',
+              headers: storableHeaders(req.headers),
+              body,
+              bodySha256: digest,
+              contentType,
+              remoteIp: req.ip,
+            },
+            deps.faults,
+          ).then((r) => {
+            span.setAttribute('hookwarden.event_id', r.eventId);
+            span.setAttribute('hookwarden.duplicate', !r.inserted);
+            return r;
+          }),
+        extractContext(req.headers),
       );
 
       // Reached only after COMMIT (persistEvent throws otherwise → 503 via error handler).

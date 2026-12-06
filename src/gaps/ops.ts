@@ -1,3 +1,4 @@
+import { withSpan } from '../observability/tracing.ts';
 import type { SecretBox } from '../crypto/secretbox.ts';
 import type { Pool, Queryable } from '../db/pool.ts';
 import { tx } from '../db/tx.ts';
@@ -185,7 +186,16 @@ export async function sweepAll(deps: SweepDeps): Promise<SweepResult[]> {
   const out: SweepResult[] = [];
   for (const conn of await listPspConnections(deps.pool, { enabledOnly: true })) {
     try {
-      out.push(await sweepConnection(deps, conn));
+      out.push(
+        await withSpan('gap.sweep', { 'hookwarden.connection': conn.name }, async (span) => {
+          const r = await sweepConnection(deps, conn);
+          span.setAttributes({
+            'hookwarden.new_findings': r.newFindings,
+            'hookwarden.status': r.status,
+          });
+          return r;
+        }),
+      );
     } catch (err) {
       deps.logger.error({ err, connection: conn.name }, 'sweep failed');
       out.push({

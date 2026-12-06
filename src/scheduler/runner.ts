@@ -1,3 +1,4 @@
+import { metrics } from '../observability/metrics.ts';
 import { hostname } from 'node:os';
 import type { Pool } from '../db/pool.ts';
 import type { Logger } from '../observability/logger.ts';
@@ -105,6 +106,10 @@ export class Scheduler {
          last_status = $4, last_error = $5, last_run_at = now()
        where name = $1 and lease_id = $2`,
       [task.name, claimed.lease_id, task.intervalMs, status, error],
+    );
+    metrics.taskDuration.observe(
+      { task: task.name, status: error ? 'error' : 'ok' },
+      (Date.now() - started) / 1000,
     );
     this.logger.debug({ task: task.name, ms: Date.now() - started, status }, 'task finished');
     return true;

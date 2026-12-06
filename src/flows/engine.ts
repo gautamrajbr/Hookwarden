@@ -1,3 +1,5 @@
+import { withSpan } from '../observability/tracing.ts';
+import { metrics } from '../observability/metrics.ts';
 import { uuidv7 } from '../crypto/uuidv7.ts';
 import type { Pool, PoolClient } from '../db/pool.ts';
 import { tx } from '../db/tx.ts';
@@ -235,7 +237,11 @@ export async function checkDue(
   };
   for (const inst of rows) {
     try {
-      const r = await checkInstance(deps, inst);
+      const r = await withSpan(
+        'reconcile.check',
+        { 'hookwarden.instance_id': inst.id, 'hookwarden.anchor': inst.anchor_key },
+        () => checkInstance(deps, inst),
+      );
       sum.checked++;
       sum.opened += r.opened;
       sum.resolved += r.resolved;
@@ -315,6 +321,10 @@ async function checkInstance(
     checkpointStatus: (stepKey) =>
       deps.probes.checkpointStatus(flow.name, inst.anchor_key, stepKey),
   });
+  for (const e of result.evidence) {
+    if (e.outcome === 'error')
+      metrics.probeErrors.inc({ source: e.probe.split(':')[0] ?? 'unknown' });
+  }
   for (const k of result.unhealthy) {
     deps.logger.warn(
       { flow: flow.name, anchor: inst.anchor_key, step: k },
@@ -342,7 +352,13 @@ async function checkInstance(
     );
     return true;
   });
+  if (applied) {
+    for (const o of result.opened) {
+      metrics.violationsOpened.inc({ flow: flow.name, step: o.stepKey, severity: o.severity });
+    }
+  }
   if (!applied) {
+    metrics.leaseLost.inc({ component: 'flows' });
     deps.logger.warn(
       { instance: inst.id },
       'instance lease lost; results discarded (another checker took over)',

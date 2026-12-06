@@ -1,0 +1,78 @@
+# Prometheus alert rules for Hookwarden. State gauges are read from Postgres, so every replica
+# reports the same value: rules aggregate with max() instead of sum().
+groups:
+  - name: hookwarden
+    rules:
+      - alert: HookwardenDown
+        expr: up{job="hookwarden"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: 'Hookwarden instance {{ $labels.instance }} is down'
+          runbook: docs/runbooks.md#hookwardendown
+
+      - alert: HookwardenIngestErrors
+        expr: |
+          sum(rate(hookwarden_ingest_requests_total{result=~"unavailable|error"}[5m]))
+            / clamp_min(sum(rate(hookwarden_ingest_requests_total[5m])), 1e-9) > 0.01
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: 'More than 1% of inbound webhooks get a 5xx (providers will retry, then may disable the webhook)'
+          runbook: docs/runbooks.md#hookwardeningesterrors
+
+      - alert: HookwardenDeliveryBacklog
+        expr: max(hookwarden_oldest_due_job_age_seconds) > 300
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: 'Oldest due delivery is {{ $value | humanizeDuration }} old (workers down or too slow)'
+          runbook: docs/runbooks.md#hookwardendeliverybacklog
+
+      - alert: HookwardenDLQGrowing
+        expr: max(hookwarden_dlq_size) > 0 and max(deriv(hookwarden_dlq_size[15m])) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: 'Dead-letter queue is growing ({{ $value }} jobs)'
+          runbook: docs/runbooks.md#hookwardendlqgrowing
+
+      - alert: HookwardenCircuitOpen
+        expr: max by (destination) (hookwarden_circuit_state) == 2
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: 'Circuit open for destination {{ $labels.destination }}'
+          runbook: docs/runbooks.md#hookwardencircuitopen
+
+      - alert: HookwardenWebhooksLikelyDisabled
+        expr: max by (connection) (hookwarden_webhooks_likely_disabled) == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: 'Provider webhooks look disabled for {{ $labels.connection }}'
+          runbook: docs/runbooks.md#hookwardenwebhookslikelydisabled
+
+      - alert: HookwardenCriticalViolation
+        expr: max by (flow, step) (hookwarden_violations_open{severity="critical"}) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: '{{ $value }} open critical violations of {{ $labels.flow }}.{{ $labels.step }}'
+          runbook: docs/runbooks.md#hookwardencriticalviolation
+
+      - alert: HookwardenProbeErrors
+        expr: sum by (source) (rate(hookwarden_probe_errors_total[10m])) > 0.1
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: 'Invariant probes against {{ $labels.source }} keep failing; those invariants are unknown'
+          runbook: docs/runbooks.md#hookwardenprobeerrors
+
+      - alert: HookwardenLeaseTakeovers
+        expr: sum by (component) (increase(hookwarden_lease_lost_total[15m])) > 10
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: 'Frequent lease takeovers in {{ $labels.component }} (overloaded or stalled processes)'
+          runbook: docs/runbooks.md#hookwardenleasetakeovers

@@ -13,6 +13,8 @@ export interface NewEvent {
   bodySha256: Buffer;
   contentType: string | null;
   remoteIp: string | null;
+  /** W3C traceparent of the ingest span (null when tracing is off). */
+  traceparent?: string | null;
 }
 
 export interface PersistResult {
@@ -49,8 +51,8 @@ export async function persistEventTx(
   const id = uuidv7();
   const { rows } = await client.query<{ id: string; inserted: boolean }>(
     `insert into events (id, endpoint_id, dedupe_key, provider_event_id, event_type, source,
-                           headers, body, body_sha256, content_type, remote_ip)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                           headers, body, body_sha256, content_type, remote_ip, traceparent)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        on conflict (endpoint_id, dedupe_key) do update
          set duplicate_count = events.duplicate_count + 1,
              last_duplicate_at = now()
@@ -67,6 +69,7 @@ export async function persistEventTx(
       e.bodySha256,
       e.contentType,
       e.remoteIp,
+      e.traceparent ?? null,
     ],
   );
   const row = rows[0];

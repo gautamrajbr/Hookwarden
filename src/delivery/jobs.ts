@@ -23,11 +23,13 @@ export interface ClaimedJob {
     body: Buffer;
     headers: Record<string, string | string[]>;
     contentType: string | null;
+    traceparent: string | null;
     eventType: string | null;
     source: 'webhook' | 'recovered' | 'internal';
   };
   destination: {
     id: string;
+    name: string;
     url: string;
     outboundSecretEnc: Buffer;
     forwardHeaders: string[];
@@ -60,8 +62,10 @@ interface ClaimRow {
   e_content_type: string | null;
   e_event_type: string | null;
   e_source: 'webhook' | 'recovered' | 'internal';
+  e_traceparent: string | null;
   d_id: string | null;
   d_url: string;
+  d_name: string;
   d_secret: Buffer;
   d_forward_headers: string[];
   d_timeout_ms: number;
@@ -113,9 +117,9 @@ export async function claimJobs(
      )
      select c.id, c.event_id, c.destination_id, c.kind, c.target_url, c.attempt_count, c.max_attempts,
             c.lease_id, c.allow_private_network, now() as db_now,
-            e.body as e_body, e.headers as e_headers, e.content_type as e_content_type,
+            e.body as e_body, e.headers as e_headers, e.content_type as e_content_type, e.traceparent as e_traceparent,
             e.event_type as e_event_type, e.source as e_source,
-            d.id as d_id, d.url as d_url, d.outbound_secret_enc as d_secret, d.forward_headers as d_forward_headers,
+            d.id as d_id, d.url as d_url, d.name as d_name, d.outbound_secret_enc as d_secret, d.forward_headers as d_forward_headers,
             d.timeout_ms as d_timeout_ms, d.backoff_base_ms as d_backoff_base_ms, d.backoff_cap_ms as d_backoff_cap_ms,
             d.retry_on_4xx as d_retry_on_4xx, d.allow_private_network as d_allow_private,
             d.max_in_flight as d_max_in_flight, d.enabled as d_enabled, d.circuit_state as d_circuit_state,
@@ -145,12 +149,14 @@ function toClaimed(r: ClaimRow): ClaimedJob {
       body: r.e_body,
       headers: r.e_headers,
       contentType: r.e_content_type,
+      traceparent: r.e_traceparent,
       eventType: r.e_event_type,
       source: r.e_source,
     },
     destination: r.d_id
       ? {
           id: r.d_id,
+          name: r.d_name,
           url: r.d_url,
           outboundSecretEnc: r.d_secret,
           forwardHeaders: r.d_forward_headers,
