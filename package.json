@@ -24,9 +24,14 @@
     "cli": "node --env-file-if-exists=.env src/cli/index.ts",
     "migrate": "node --env-file-if-exists=.env src/cli/index.ts migrate",
     "db:dev": "node scripts/db-dev.ts",
-    "test": "vitest run",
+    "test": "vitest run --project unit --project integration",
     "test:unit": "vitest run --project unit",
-    "test:integration": "vitest run --project integration"
+    "test:integration": "vitest run --project integration",
+    "test:e2e": "vitest run --project e2e --reporter=verbose",
+    "test:all": "vitest run",
+    "sandbox": "node sandbox/main.ts",
+    "demo": "node sandbox/demo.ts",
+    "bench": "node scripts/bench.ts"
   },
   "dependencies": {
     "@fastify/rate-limit": "11.3.0",

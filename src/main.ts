@@ -9,6 +9,7 @@ import { gapSweepTask } from './gaps/ops.ts';
 import { FlowChecker, flowDiscoverTask, type EngineDeps } from './flows/engine.ts';
 import { ProbeRunner } from './flows/probes.ts';
 import { alertsTask } from './alerts/reconcile.ts';
+import { retentionTask } from './ops/retention.ts';
 import { Scheduler } from './scheduler/runner.ts';
 import { createLogger } from './observability/logger.ts';
 import { registerStateGauges, startMetricsServer } from './observability/metrics.ts';
@@ -111,6 +112,14 @@ async function main(): Promise<void> {
               logger: logger.child({ component: 'alerts' }),
               repeatMs: config.ALERT_REPEAT_HOURS * 3_600_000,
               publicUrl: config.PUBLIC_URL,
+            }),
+            retentionTask({
+              pool,
+              logger: logger.child({ component: 'retention' }),
+              policy: {
+                eventsDays: config.RETENTION_EVENTS_DAYS,
+                evidenceDays: config.RETENTION_EVIDENCE_DAYS,
+              },
             }),
           ],
         })

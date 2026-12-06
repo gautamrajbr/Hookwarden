@@ -1,0 +1,72 @@
+# The full sandbox with Postgres, Prometheus, Grafana and Jaeger:
+#   docker compose -f docker-compose.sandbox.yml up
+# Hookwarden UI http://localhost:8080/ui (admin token is printed in the hookwarden logs),
+# Grafana http://localhost:3000 (anonymous viewer), Jaeger http://localhost:16686,
+# Prometheus http://localhost:9090. Chaos endpoints of the mocks: localhost:4010/4020/4030.
+# Everything here is throwaway sandbox data with fixed dev credentials; do not expose it.
+name: hookwarden-sandbox
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'postgres']
+      interval: 2s
+      retries: 30
+
+  hookwarden:
+    image: node:24-alpine
+    working_dir: /app
+    command: sh -c "npm ci --no-audit --no-fund && npm run sandbox"
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+    environment:
+      SANDBOX_DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres
+      SANDBOX_HOST: 0.0.0.0
+      SANDBOX_PSP_PORT: 4010
+      SANDBOX_STORE_PORT: 4020
+      SANDBOX_TPL_PORT: 4030
+      PORT: 8080
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: 9464
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      SANDBOX_ORDERS_PER_MIN: 6
+    ports:
+      - '127.0.0.1:8080:8080'
+      - '127.0.0.1:4010:4010'
+      - '127.0.0.1:4020:4020'
+      - '127.0.0.1:4030:4030'
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - '127.0.0.1:9090:9090'
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/hookwarden-dashboard.json
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/hookwarden-dashboard.json:/var/lib/grafana/dashboards/hookwarden-dashboard.json:ro
+    ports:
+      - '127.0.0.1:3000:3000'
+
+  jaeger:
+    image: jaegertracing/jaeger:2.9.0
+    ports:
+      - '127.0.0.1:16686:16686'
+
+volumes:
+  node_modules:

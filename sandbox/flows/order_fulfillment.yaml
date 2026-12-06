@@ -1,0 +1,83 @@
+# Sandbox copy of examples/flows/order_fulfillment.yaml, wired to the mock services.
+# ${TPL_URL} and ${STORE_URL} are filled in by sandbox/world.ts (ports are picked at start).
+name: order_fulfillment
+description: Payment captured -> webhook received -> supplier order placed -> supplier confirmed -> shipped
+
+sources:
+  store: { type: postgres, dsnEnv: STORE_DB_URL, statementTimeoutMs: 3000 }
+  razorpay: { type: razorpay, connection: rzp-sandbox }
+  tpl:
+    type: http
+    baseUrl: '${TPL_URL}'
+    headers: { authorization: 'env:TPL_AUTH' }
+    rateBudgetPerMin: 6000
+  inbox: { type: hookwarden_events, endpoint: razorpay-sandbox }
+  reports: { type: checkpoints }
+
+anchor:
+  source: store
+  query: |
+    select id as key, razorpay_order_id, net_paid_paise, created_at as started_at
+    from orders
+    where created_at >= $1 and created_at < $2 and status <> 'cancelled'
+  discoverEvery: 1m
+  closeAfter: 7d
+
+steps:
+  - key: payment_captured
+    description: The PSP captured exactly what the order says was paid.
+    graceWindow: 2m
+    severity: critical
+    watch: true
+    probe:
+      source: razorpay
+      op: order_payments
+      params: { orderId: '{{anchor.razorpay_order_id}}' }
+    assert:
+      money_parity: { expected: '{{anchor.net_paid_paise}}' }
+
+  - key: webhook_received
+    after: [payment_captured]
+    graceWindow: 10m
+    severity: warning
+    probe:
+      source: inbox
+      dedupeKeyPrefix: 'payment.captured:'
+      match: { path: '$.payload.payment.entity.order_id', equals: '{{anchor.razorpay_order_id}}' }
+    assert: { exists: true }
+
+  - key: supplier_order_placed
+    after: [payment_captured]
+    graceWindow: 15m
+    severity: critical
+    probe:
+      source: store
+      query: select supplier_order_id from orders where id = $1
+      params: ['{{anchor.key}}']
+    assert: { not_null: supplier_order_id }
+    blindSpot:
+      checkpoint: { source: reports }
+      onStartedWithoutResult: manual_check
+    remediations:
+      - action: retry_supplier_order
+        description: Ask the shop to re-submit the supplier order (idempotent by order id)
+
+  - key: supplier_confirmed
+    after: [supplier_order_placed]
+    graceWindow: 30m
+    severity: warning
+    probe:
+      source: tpl
+      request: { path: '/orders/{{steps.supplier_order_placed.observed.supplier_order_id}}' }
+    assert: { in: { path: status, values: [CONFIRMED, PACKED, SHIPPED, DELIVERED] } }
+
+  - key: shipped
+    after: [supplier_confirmed]
+    graceWindow: 48h
+    severity: warning
+    probe:
+      source: tpl
+      request: { path: '/orders/{{steps.supplier_order_placed.observed.supplier_order_id}}' }
+    assert: { in: { path: status, values: [SHIPPED, DELIVERED] } }
+
+remediationTarget: { url: '${STORE_URL}/remediate', secretEnv: STORE_REMEDIATION_SECRET }

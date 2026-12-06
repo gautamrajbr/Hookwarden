@@ -20,7 +20,15 @@
   },
   "tags": ["hookwarden"],
   "templating": {
-    "list": []
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "hide": 0
+      }
+    ]
   },
   "annotations": {
     "list": []
