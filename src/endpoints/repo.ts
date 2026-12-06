@@ -6,6 +6,7 @@ import { firstRow, type Queryable } from '../db/pool.ts';
 import { genericHmacConfig } from '../ingest/providers/generic.ts';
 import { getProvider, providerNames, type ProviderName } from '../ingest/providers/index.ts';
 import type { DedupeStrategy } from '../ingest/dedupe.ts';
+import { SsrfError, validateDestinationUrl } from '../delivery/ssrf.ts';
 
 export type EndpointStatus = 'active' | 'paused' | 'disabled';
 
@@ -192,8 +193,19 @@ export async function createDestination(
   db: Queryable,
   box: SecretBox,
   input: CreateDestinationInput,
+  policy: { allowHttp: boolean } = { allowHttp: false },
 ): Promise<{ destination: Destination; outboundSecret: string }> {
   const v = createDestinationInput.parse(input);
+  try {
+    // Config-time SSRF check (literal IPs, scheme, credentials). DNS is re-checked on every connect.
+    validateDestinationUrl(v.url, {
+      allowPrivate: v.allowPrivateNetwork,
+      allowHttp: policy.allowHttp,
+    });
+  } catch (err) {
+    if (err instanceof SsrfError) throw new EndpointValidationError(err.message);
+    throw err;
+  }
   if (v.backoffCapMs < v.backoffBaseMs)
     throw new EndpointValidationError('backoffCapMs must be >= backoffBaseMs');
   const id = uuidv7();

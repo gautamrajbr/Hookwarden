@@ -30,6 +30,9 @@ const envSchema = z.object({
         .filter(Boolean),
     )
     .pipe(z.array(base64Key32)),
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(1000).default(32),
+  WORKER_POLL_MS: z.coerce.number().int().min(50).max(60_000).default(1000),
+  CIRCUIT_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(1000).default(10),
   INGEST_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(3000),
   SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(30_000),
   ALLOW_PRIVATE_REPLAY: bool.default(false),
