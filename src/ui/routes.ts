@@ -14,6 +14,7 @@ import {
   type AttemptItem,
 } from '../ops/jobs.ts';
 import { getStats } from '../ops/stats.ts';
+import { connectionHealth, ignoreGap, listGaps, recoverGap } from '../gaps/ops.ts';
 import {
   authenticate,
   CSRF_COOKIE,
@@ -240,7 +241,7 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
               ${card(s.oldestDueJobAgeSec === null ? '—' : `${s.oldestDueJobAgeSec}s`, 'oldest due job')}
               ${card(s.openCircuits, 'open circuits', '/ui/endpoints')}
               ${card(s.rejectedLast24h, 'rejected · 24h')}
-              ${card(s.openGaps, 'missing webhooks (gaps)')}
+              ${card(s.openGaps, 'missing webhooks (gaps)', '/ui/gaps')}
               ${card(s.openViolations, 'open invariant violations')}
             </div>`,
         );
@@ -552,6 +553,152 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
       }),
     );
 
+    // ── Gaps (missing webhooks) ──
+    const GAP_STATUSES = ['open', 'recovered', 'late_webhook_arrived', 'ignored'] as const;
+    ui.get(
+      '/ui/gaps',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const q = req.query as { msg?: string; cursor?: string; status?: string };
+        const status = GAP_STATUSES.find((s) => s === q.status) ?? 'open';
+        const [conns, res] = await Promise.all([
+          connectionHealth(d.pool),
+          listGaps(d.pool, {
+            status,
+            cursor: /^[0-9a-f-]{36}$/.test(q.cursor ?? '') ? q.cursor : undefined,
+            limit: 50,
+          }),
+        ]);
+        const canAct = roleAllows(actor.role, 'operator') && status === 'open';
+        const action = (id: string, verb: 'recover' | 'ignore', label: string): Safe =>
+          html`<form method="post" action="/ui/gaps/${id}/${verb}" class="inline">
+            <input type="hidden" name="_csrf" value="${csrf}" />
+            <button type="submit" class="${verb === 'recover' ? 'primary' : ''}">${label}</button>
+          </form>`;
+        return page(
+          'Missing webhooks',
+          { actor, csrf, nav: 'gaps' },
+          html`${q.msg ? html`<div class="flash">${q.msg}</div>` : ''}
+            <h1>Missing webhooks</h1>
+            <p class="muted">
+              The gap detector reads the provider's API (read-only) and lists webhooks it should
+              have sent but never did. Recovered events are marked and go through normal delivery; a
+              late real webhook is deduplicated against them.
+            </p>
+            ${conns.map(
+              (c) =>
+                html`${c.webhooksSuspectedSince ? html`<div class="flash err">Provider webhooks for <b>${c.name}</b> look disabled since ${timeAgo(c.webhooksSuspectedSince)}: events exist at the provider but are not arriving. Check the webhook settings in the provider dashboard.</div>` : ''}`,
+            )}
+            <table>
+              <tr>
+                <th>Connection</th>
+                <th>Enabled</th>
+                <th>Auto-recover</th>
+                <th>Checked up to</th>
+                <th>Last run</th>
+                <th>Last full pass</th>
+                <th>Speed</th>
+                <th>Open gaps</th>
+              </tr>
+              ${conns.map(
+                (c) =>
+                  html`<tr>
+                    <td>${c.name}</td>
+                    <td>${c.enabled ? 'yes' : 'no'}</td>
+                    <td>${c.autoRecover ? 'yes' : 'no'}</td>
+                    <td>${c.sweptUntil ? timeAgo(c.sweptUntil) : '—'}</td>
+                    <td>${c.lastRunAt ? timeAgo(c.lastRunAt) : '—'} ${pill(c.lastStatus)}</td>
+                    <td>${c.lastPassCompletedAt ? timeAgo(c.lastPassCompletedAt) : '—'}</td>
+                    <td>
+                      ${c.throttleFactor === null ? '—' : `${Math.round(c.throttleFactor * 100)}%`}
+                    </td>
+                    <td>${c.openGaps}</td>
+                  </tr>`,
+              )}
+              ${
+                conns.length === 0
+                  ? html`<tr>
+                      <td colspan="8" class="muted">
+                        No PSP connections. Add one with
+                        <span class="mono">hookwarden psp add</span>.
+                      </td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            <p>
+              ${GAP_STATUSES.map(
+                (s) =>
+                  html`<a href="/ui/gaps?status=${s}" class="${s === status ? 'on' : ''}"
+                      >${s.replaceAll('_', ' ')}</a
+                    >
+                    · `,
+              )}
+            </p>
+            <table>
+              <tr>
+                <th>Detected</th>
+                <th>Connection</th>
+                <th>Expected event</th>
+                <th>Entity</th>
+                <th>Amount</th>
+                <th>Status</th>
+                <th></th>
+              </tr>
+              ${res.items.map(
+                (g) =>
+                  html`<tr>
+                    <td>${timeAgo(g.detectedAt)}</td>
+                    <td>${g.connection}</td>
+                    <td class="mono">${g.expectedEventType}</td>
+                    <td class="mono">${g.entityId}</td>
+                    <td>${g.amount === null ? '—' : (g.amount / 100).toFixed(2)}</td>
+                    <td>
+                      ${pill(g.status)}
+                      ${g.recoveredEventId ? html` <a href="/ui/events/${g.recoveredEventId}">event</a>` : ''}
+                      ${g.resolvedBy ? html` <span class="muted">by ${g.resolvedBy}</span>` : ''}
+                    </td>
+                    <td>
+                      ${canAct ? html`${action(g.id, 'recover', 'Recover')} ${action(g.id, 'ignore', 'Ignore')}` : ''}
+                    </td>
+                  </tr>`,
+              )}
+              ${
+                res.items.length === 0
+                  ? html`<tr>
+                      <td colspan="7" class="muted">Nothing here.</td>
+                    </tr>`
+                  : ''
+              }
+            </table>
+            ${res.nextCursor ? html`<p><a href="/ui/gaps?status=${status}&cursor=${res.nextCursor}">Older →</a></p>` : ''}`,
+        );
+      }),
+    );
+
+    const gapId = (req: FastifyRequest): string => {
+      const { id } = req.params as { id: string };
+      if (!/^[0-9a-f-]{36}$/.test(id)) throw new OpsError(400, 'bad_request', 'invalid id');
+      return id;
+    };
+    ui.post(
+      '/ui/gaps/:id/recover',
+      guard('operator', async (req, reply, actor) => {
+        await recoverGap(d.pool, gapId(req), actor);
+        await reply.redirect(
+          `/ui/gaps?msg=${encodeURIComponent('Recovered: event injected for delivery.')}`,
+        );
+        return undefined;
+      }),
+    );
+    ui.post(
+      '/ui/gaps/:id/ignore',
+      guard('operator', async (req, reply, actor) => {
+        await ignoreGap(d.pool, gapId(req), actor);
+        await reply.redirect(`/ui/gaps?msg=${encodeURIComponent('Finding ignored.')}`);
+        return undefined;
+      }),
+    );
+
     // ── Endpoints ──
     ui.get(
       '/ui/endpoints',
@@ -713,7 +860,7 @@ function page(
             ? html`<header>
                 <div class="brand">Hookwarden<small>invariants as code</small></div>
                 <nav>
-                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
+                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/gaps', 'gaps', 'Gaps')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
                 </nav>
                 <span class="muted">${ctx.actor.name} · ${ctx.actor.role}</span>
                 <form method="post" action="/ui/logout">

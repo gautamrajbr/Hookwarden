@@ -5,6 +5,8 @@ import { LocalKeyProvider, SecretBox } from './crypto/secretbox.ts';
 import { parseRedactKeys } from './ops/redact.ts';
 import { createPool } from './db/pool.ts';
 import { DeliveryWorker } from './delivery/worker.ts';
+import { gapSweepTask } from './gaps/ops.ts';
+import { Scheduler } from './scheduler/runner.ts';
 import { createLogger } from './observability/logger.ts';
 
 /**
@@ -70,11 +72,24 @@ async function main(): Promise<void> {
       })
     : null;
 
+  const runScheduler = config.HOOKWARDEN_ROLE === 'scheduler' || config.HOOKWARDEN_ROLE === 'all';
+  const scheduler = runScheduler
+    ? new Scheduler({
+        pool,
+        logger: logger.child({ component: 'scheduler' }),
+        tasks: [gapSweepTask({ pool, box, logger: logger.child({ component: 'gaps' }) })],
+      })
+    : null;
+
+  const readinessChecks: Record<string, () => boolean> = {};
+  if (worker) readinessChecks.delivery_worker = () => worker.healthy();
+  if (scheduler) readinessChecks.scheduler = () => scheduler.healthy();
+
   const app = buildServer({
     pool,
     logger,
     trustProxyHops: config.TRUST_PROXY_HOPS,
-    ...(worker && { readinessChecks: { delivery_worker: () => worker.healthy() } }),
+    readinessChecks,
     ...(serveIngest && {
       operator: {
         box,
@@ -97,6 +112,10 @@ async function main(): Promise<void> {
   if (worker) {
     worker.start();
     stoppers.push(() => worker.stop(config.SHUTDOWN_GRACE_MS - 2000));
+  }
+  if (scheduler) {
+    scheduler.start();
+    stoppers.push(() => scheduler.stop());
   }
 
   await app.listen({ host: config.HOST, port: config.PORT });

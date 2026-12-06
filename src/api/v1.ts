@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { createToken, listTokens, revokeToken, tokenRoles } from '../auth/tokens.ts';
 import type { SecretBox } from '../crypto/secretbox.ts';
 import type { Pool } from '../db/pool.ts';
+import type { Logger } from '../observability/logger.ts';
 import { tx } from '../db/tx.ts';
 import {
   createDestination,
@@ -19,6 +20,14 @@ import {
   updateEndpoint,
   updateEndpointInput,
 } from '../endpoints/repo.ts';
+import {
+  createPspConnection,
+  createPspConnectionInput,
+  listPspConnections,
+  updatePspConnection,
+  updatePspConnectionInput,
+} from '../gaps/connections.ts';
+import { connectionHealth, ignoreGap, listGaps, recoverGap, sweepAll } from '../gaps/ops.ts';
 import { audit, listAudit } from '../ops/audit.ts';
 import { notFound } from '../ops/errors.ts';
 import { getEvent, jobsForEvent, listEvents, replayEvent } from '../ops/events.ts';
@@ -35,6 +44,7 @@ export interface ApiDeps {
   allowHttp: boolean;
   allowPrivateReplay: boolean;
   redactKeys: readonly string[];
+  logger: Logger;
 }
 
 export const API_PREFIX = '/api/v1';
@@ -328,6 +338,112 @@ export function apiRoutes(d: ApiDeps) {
       handler: async ({ params, actor }) => {
         await cancelJob(pool, params.id, actor);
         return { status: 'cancelled' };
+      },
+    }),
+
+    // ── Gap detector ──
+    route({
+      method: 'GET',
+      url: '/psp-connections',
+      role: 'viewer',
+      tag: 'gaps',
+      summary: 'PSP connections with sweep health (credentials never leave the database)',
+      handler: async () => ({ items: await connectionHealth(pool) }),
+    }),
+    route({
+      method: 'POST',
+      url: '/psp-connections',
+      role: 'admin',
+      tag: 'gaps',
+      summary: 'Connect a PSP account (read-only API key) for missing-webhook detection',
+      status: 201,
+      body: createPspConnectionInput,
+      handler: async ({ body, actor }) =>
+        tx(pool, async (client) => {
+          const conn = await createPspConnection(client, box, body, { allowHttp: d.allowHttp });
+          await audit(
+            client,
+            actor,
+            'psp_connection.create',
+            { type: 'psp_connection', id: conn.id },
+            { name: conn.name, autoRecover: conn.autoRecover },
+          );
+          return conn;
+        }),
+    }),
+    route({
+      method: 'PATCH',
+      url: '/psp-connections/:id',
+      role: 'admin',
+      tag: 'gaps',
+      summary: 'Enable/disable, toggle auto-recover, or change the request budget',
+      params: idParam,
+      body: updatePspConnectionInput,
+      handler: async ({ params, body, actor }) => {
+        if (!(await updatePspConnection(pool, params.id, body))) throw notFound('psp connection');
+        await audit(
+          pool,
+          actor,
+          'psp_connection.update',
+          { type: 'psp_connection', id: params.id },
+          body,
+        );
+        return (await listPspConnections(pool)).find((c) => c.id === params.id);
+      },
+    }),
+    route({
+      method: 'POST',
+      url: '/psp-connections/sweep',
+      role: 'operator',
+      tag: 'gaps',
+      summary: 'Run a sweep of every enabled connection now (normally the scheduler does this)',
+      handler: async ({ actor }) => {
+        const results = await sweepAll({ pool, box, logger: d.logger });
+        await audit(
+          pool,
+          actor,
+          'gap.sweep',
+          { type: 'psp_connection', id: '*' },
+          {
+            connections: results.length,
+          },
+        );
+        return { items: results };
+      },
+    }),
+    route({
+      method: 'GET',
+      url: '/gaps',
+      role: 'viewer',
+      tag: 'gaps',
+      summary: 'Gap findings: webhooks the provider should have sent but never did',
+      query: z.object({
+        status: z.enum(['open', 'recovered', 'late_webhook_arrived', 'ignored']).optional(),
+        cursor,
+        limit,
+      }),
+      handler: ({ query }) => listGaps(pool, query),
+    }),
+    route({
+      method: 'POST',
+      url: '/gaps/:id/recover',
+      role: 'operator',
+      tag: 'gaps',
+      summary: 'Inject the missing event (marked recovered) into the normal delivery pipeline',
+      status: 202,
+      params: idParam,
+      handler: ({ params, actor }) => recoverGap(pool, params.id, actor),
+    }),
+    route({
+      method: 'POST',
+      url: '/gaps/:id/ignore',
+      role: 'operator',
+      tag: 'gaps',
+      summary: 'Close a finding without recovering it',
+      params: idParam,
+      handler: async ({ params, actor }) => {
+        await ignoreGap(pool, params.id, actor);
+        return { status: 'ignored' };
       },
     }),
 

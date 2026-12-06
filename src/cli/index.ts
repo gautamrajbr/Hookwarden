@@ -18,7 +18,12 @@ import {
   findEndpointBySlug,
   rotateEndpointSecret,
 } from '../endpoints/repo.ts';
+import { createPspConnection, updatePspConnection } from '../gaps/connections.ts';
+import { SUPPORTED_EVENT_TYPES } from '../gaps/expected.ts';
+import { connectionHealth, ignoreGap, listGaps, recoverGap, sweepAll } from '../gaps/ops.ts';
 import { providerNames } from '../ingest/providers/index.ts';
+import { audit } from '../ops/audit.ts';
+import { createLogger } from '../observability/logger.ts';
 import type { Actor } from '../ops/audit.ts';
 import { getEvent, listEvents, replayEvent } from '../ops/events.ts';
 import { bulkRetryDead, listAttempts, listJobs, retryDeadJob } from '../ops/jobs.ts';
@@ -356,6 +361,165 @@ dlq
       }
     });
   });
+
+const psp = program
+  .command('psp')
+  .description('PSP connections for the missing-webhook (gap) detector');
+
+psp
+  .command('add')
+  .description('connect a Razorpay account with a read-only API key')
+  .requiredOption('--name <name>', 'connection name, e.g. rzp-live')
+  .requiredOption('--endpoint <slug>', "inbound endpoint that receives this account's webhooks")
+  .requiredOption('--key-id <id>', 'Razorpay key id (rzp_live_... / rzp_test_...)')
+  .requiredOption('--key-secret-env <VAR>', 'environment variable holding the key secret')
+  .option('--api-base-url <url>', 'API base URL (for the sandbox mock)', 'https://api.razorpay.com')
+  .addOption(
+    new Option('--events <types...>', 'event types to check').choices([...SUPPORTED_EVENT_TYPES]),
+  )
+  .option('--auto-recover', 'inject missing events automatically (default: operator approves)')
+  .option('--lookback <minutes>', 're-check window', (v) => Number(v), 360)
+  .option('--settle <minutes>', 'ignore events younger than this', (v) => Number(v), 10)
+  .option('--budget <perMinute>', 'max API requests per minute', (v) => Number(v), 30)
+  .action(
+    async (opts: {
+      name: string;
+      endpoint: string;
+      keyId: string;
+      keySecretEnv: string;
+      apiBaseUrl: string;
+      events?: (typeof SUPPORTED_EVENT_TYPES)[number][];
+      autoRecover?: boolean;
+      lookback: number;
+      settle: number;
+      budget: number;
+    }) => {
+      const keySecret = readSecret({ secretEnv: opts.keySecretEnv });
+      if (!keySecret) throw new Error('--key-secret-env is required');
+      await withPool(async (pool, config) => {
+        const box = secretBox(config);
+        const ep = await findEndpointBySlug(pool, box, opts.endpoint);
+        if (!ep) throw new Error(`endpoint ${opts.endpoint} not found`);
+        const conn = await createPspConnection(
+          pool,
+          box,
+          {
+            name: opts.name,
+            keyId: opts.keyId,
+            keySecret,
+            apiBaseUrl: opts.apiBaseUrl,
+            injectEndpointId: ep.id,
+            autoRecover: opts.autoRecover ?? false,
+            lookbackMinutes: opts.lookback,
+            settleDelayMinutes: opts.settle,
+            rateBudgetPerMin: opts.budget,
+            ...(opts.events && { eventTypes: opts.events }),
+          },
+          { allowHttp: config.ALLOW_HTTP_DESTINATIONS },
+        );
+        await audit(pool, CLI_ACTOR, 'psp_connection.create', {
+          type: 'psp_connection',
+          id: conn.id,
+        });
+        console.log(`connection ${conn.name} (${conn.id}) → endpoint ${opts.endpoint}`);
+        console.log(
+          `checking: ${conn.eventTypes.join(', ')}; auto-recover ${conn.autoRecover ? 'on' : 'off'}`,
+        );
+      });
+    },
+  );
+
+psp.command('list').action(async () => {
+  await withPool(async (pool) => {
+    for (const c of await connectionHealth(pool)) {
+      console.log(
+        `${c.name}  ${c.enabled ? 'enabled' : 'disabled'}  auto-recover ${c.autoRecover ? 'on' : 'off'}  open gaps ${c.openGaps}  last ${c.lastStatus ?? 'never run'}${c.webhooksSuspectedSince ? '  WEBHOOKS LOOK DISABLED' : ''}`,
+      );
+    }
+  });
+});
+
+psp
+  .command('set <id>')
+  .description('enable/disable a connection or toggle auto-recover')
+  .option('--enable')
+  .option('--disable')
+  .option('--auto-recover <on|off>')
+  .action(
+    async (id: string, opts: { enable?: boolean; disable?: boolean; autoRecover?: string }) => {
+      await withPool(async (pool) => {
+        const patch = {
+          ...(opts.enable && { enabled: true }),
+          ...(opts.disable && { enabled: false }),
+          ...(opts.autoRecover && { autoRecover: opts.autoRecover === 'on' }),
+        };
+        if (!(await updatePspConnection(pool, id, patch))) throw new Error('connection not found');
+        await audit(
+          pool,
+          CLI_ACTOR,
+          'psp_connection.update',
+          { type: 'psp_connection', id },
+          patch,
+        );
+        console.log('updated');
+      });
+    },
+  );
+
+psp
+  .command('sweep')
+  .description('run one sweep of every enabled connection now')
+  .action(async () => {
+    await withPool(async (pool, config) => {
+      const results = await sweepAll({
+        pool,
+        box: secretBox(config),
+        logger: createLogger(config.LOG_LEVEL),
+      });
+      for (const r of results) {
+        console.log(
+          `${r.connection}: ${r.status}${r.error ? ` (${r.error})` : ''}  requests ${r.requests}  expected ${r.expected}  missing ${r.missing}  new ${r.newFindings}  recovered ${r.recovered}${r.passCompleted ? '  full pass done' : ''}`,
+        );
+      }
+      if (results.length === 0) console.log('no enabled connections');
+    });
+  });
+
+const gaps = program.command('gaps').description('missing-webhook findings');
+
+gaps
+  .command('list')
+  .addOption(
+    new Option('--status <s>')
+      .choices(['open', 'recovered', 'late_webhook_arrived', 'ignored'])
+      .default('open'),
+  )
+  .option('--limit <n>', 'max rows', (v) => Number(v), 50)
+  .action(async (opts: { status: string; limit: number }) => {
+    await withPool(async (pool) => {
+      const res = await listGaps(pool, { status: opts.status, limit: opts.limit });
+      for (const g of res.items) {
+        console.log(
+          `${g.id}  ${g.connection}  ${g.expectedEventType}  ${g.entityId}  ${g.status}  ${g.detectedAt.toISOString()}`,
+        );
+      }
+      if (res.items.length === 0) console.log(`no ${opts.status} gaps`);
+    });
+  });
+
+gaps.command('recover <id>').action(async (id: string) => {
+  await withPool(async (pool) => {
+    const r = await recoverGap(pool, id, CLI_ACTOR);
+    console.log(`recovered: event ${r.eventId ?? '?'} queued for delivery`);
+  });
+});
+
+gaps.command('ignore <id>').action(async (id: string) => {
+  await withPool(async (pool) => {
+    await ignoreGap(pool, id, CLI_ACTOR);
+    console.log('ignored');
+  });
+});
 
 program.parseAsync().catch((err: unknown) => {
   console.error(err instanceof Error ? err.message : String(err));
