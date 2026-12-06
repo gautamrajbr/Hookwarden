@@ -2,6 +2,7 @@ import { buildServer } from './api/server.ts';
 import { ConfigError, loadConfig } from './config/index.ts';
 import { LocalKeyProvider, SecretBox } from './crypto/secretbox.ts';
 import { createPool } from './db/pool.ts';
+import { DeliveryWorker } from './delivery/worker.ts';
 import { createLogger } from './observability/logger.ts';
 
 /**
@@ -45,10 +46,24 @@ async function main(): Promise<void> {
     ),
   );
 
+  const runWorker = config.HOOKWARDEN_ROLE === 'worker' || config.HOOKWARDEN_ROLE === 'all';
+  const worker = runWorker
+    ? new DeliveryWorker({
+        pool,
+        box,
+        logger: logger.child({ component: 'delivery' }),
+        concurrency: config.WORKER_CONCURRENCY,
+        pollMs: config.WORKER_POLL_MS,
+        allowHttp: config.ALLOW_HTTP_DESTINATIONS,
+        circuit: { failureThreshold: config.CIRCUIT_FAILURE_THRESHOLD },
+      })
+    : null;
+
   const app = buildServer({
     pool,
     logger,
     trustProxyHops: config.TRUST_PROXY_HOPS,
+    ...(worker && { readinessChecks: { delivery_worker: () => worker.healthy() } }),
     ...(serveIngest && {
       ingest: {
         box,
@@ -58,6 +73,11 @@ async function main(): Promise<void> {
     }),
   });
   const stoppers: (() => Promise<void>)[] = [];
+
+  if (worker) {
+    worker.start();
+    stoppers.push(() => worker.stop(config.SHUTDOWN_GRACE_MS - 2000));
+  }
 
   await app.listen({ host: config.HOST, port: config.PORT });
   logger.info({ role: config.HOOKWARDEN_ROLE }, 'hookwarden started');

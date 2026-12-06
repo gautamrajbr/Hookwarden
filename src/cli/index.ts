@@ -183,15 +183,20 @@ program
         const box = secretBox(config);
         const ep = await findEndpointBySlug(pool, box, opts.endpoint);
         if (!ep) throw new Error(`endpoint ${opts.endpoint} not found`);
-        const { destination, outboundSecret } = await createDestination(pool, box, {
-          endpointId: ep.id,
-          name: opts.name,
-          url: opts.url,
-          ...(opts.forwardHeader && { forwardHeaders: opts.forwardHeader }),
-          ...(opts.maxAttempts !== undefined && { maxAttempts: opts.maxAttempts }),
-          ...(opts.timeoutMs !== undefined && { timeoutMs: opts.timeoutMs }),
-          ...(opts.allowPrivateNetwork && { allowPrivateNetwork: true }),
-        });
+        const { destination, outboundSecret } = await createDestination(
+          pool,
+          box,
+          {
+            endpointId: ep.id,
+            name: opts.name,
+            url: opts.url,
+            ...(opts.forwardHeader && { forwardHeaders: opts.forwardHeader }),
+            ...(opts.maxAttempts !== undefined && { maxAttempts: opts.maxAttempts }),
+            ...(opts.timeoutMs !== undefined && { timeoutMs: opts.timeoutMs }),
+            ...(opts.allowPrivateNetwork && { allowPrivateNetwork: true }),
+          },
+          { allowHttp: config.ALLOW_HTTP_DESTINATIONS },
+        );
         console.log(`destination added: ${destination.name} → ${destination.url}`);
         console.log(`  outbound signing secret (Standard Webhooks, shown once): ${outboundSecret}`);
       });

@@ -592,7 +592,7 @@ Hosts verify `webhook-signature` with any Standard Webhooks library (documented 
 | SSRF blocked | `dead` immediately, outcome `ssrf_blocked` |
 | attempts exhausted | `dead` (DLQ) + alert |
 
-Backoff: full jitter, `delay = random(0, min(cap, base * 2^(attempt-1)))`, with a floor of `base/2`. Default schedule spans ~ 24 h over 12 attempts. Pure function, unit/property-tested.
+Backoff: jittered, `delay = uniform(base/2, min(cap, base * 2^(attempt-1)))`. Defaults (base 5 s, cap 1 h, 12 attempts) retry for roughly 1–4 h; raise `max_attempts`/`backoff_cap_ms` per destination for longer windows. During an outage the circuit breaker (§7.5) defers the backlog **without consuming attempts**, so long outages don't exhaust retries. Pure function, unit-tested.
 
 Redirects: not followed (3xx = failure, `http_error`). Avoids SSRF via redirect.
 
@@ -1006,14 +1006,14 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** signed curl → 202, duplicate → 200, tampered → 401, DB down → 503 (tests prove).
 
 ### M2 — Delivery engine
-- [ ] Claim SQL with SKIP LOCKED, lease, fencing; stale lease recovery
-- [ ] Worker loop (LISTEN + poll), concurrency, per-destination cap, graceful shutdown
-- [ ] SSRF guard (classifier + pinned DNS lookup in undici), no redirects
-- [ ] Standard Webhooks outbound signing + header forwarding + traceparent
-- [ ] Outcome classification, backoff + jitter, Retry-After, DLQ
-- [ ] Circuit breaker (DB-backed, half-open probe)
-- [ ] Attempt log with response snippet
-- [ ] Tests: concurrency claim, stale lease, fencing, backoff, DLQ, circuit, SSRF table
+- [x] Claim SQL with SKIP LOCKED, lease, fencing; stale lease recovery
+- [x] Worker loop (LISTEN + poll), concurrency, per-destination cap, graceful shutdown
+- [x] SSRF guard (classifier + pinned DNS lookup in undici), no redirects
+- [x] Standard Webhooks outbound signing + header forwarding (traceparent added in M7)
+- [x] Outcome classification, backoff + jitter, Retry-After, DLQ
+- [x] Circuit breaker (DB-backed, half-open probe)
+- [x] Attempt log with response snippet
+- [x] Tests: concurrency claim, stale lease, fencing, backoff, DLQ, circuit, SSRF table
 - **Done when:** E1–E3 scenarios pass in integration form.
 
 ### M3 — Operator API, UI, CLI, auth, audit
