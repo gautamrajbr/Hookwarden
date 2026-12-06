@@ -1078,11 +1078,11 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** `npm run test:e2e` passes all 12 scenarios in CI. (Passes locally; added to CI workflow.)
 
 ### M9 — Deployment
-- [ ] Production Dockerfile (non-root, distroless), compose for prod
-- [ ] Release workflow (GHCR multi-arch, SBOM, provenance), CodeQL, Trivy, Dependabot
-- [ ] Terraform OCI module (+ `terraform validate`/`tflint` in CI)
-- [ ] `oci-vault` KeyProvider
-- **Done when:** tagged release produces image; Terraform validates; doc walk-through deploys to OCI.
+- [x] Production Dockerfile (distroless `nonroot`, `--ignore-scripts` install, healthcheck), `docker-compose.yml` (migrate one-shot → api, 2 workers, scheduler; read-only, cap_drop ALL). Prod dependency tree verified locally (CLI, migrate, server boot from `dist`); image build itself runs in CI (no Docker here).
+- [x] Release workflow (GHCR amd64+arm64, buildx SBOM + provenance, attest-build-provenance, SPDX on the release), CodeQL (security-extended), Trivy image scan in CI, Dependabot (npm, actions, docker, terraform)
+- [x] Terraform OCI module `deploy/terraform/oci` (VCN, NSGs, NAT/service gateway, A1 Flex + cloud-init, managed or self-hosted Postgres, Vault + generated data key without plaintext, dynamic group + KEY_DECRYPT-only policy, flexible LB with TLS + redirect). `terraform validate` + `tflint` pass locally (Terraform 1.17.3, OCI provider 7.32) and run in CI.
+- [x] `oci-vault` KeyProvider (envelope: unwrap at boot via instance/resource principal or config file; OCI SDK optional, lazy-loaded) + `hookwarden keys generate|rotate` (re-encrypt all secrets) + tests
+- **Done when:** tagged release produces image; Terraform validates; doc walk-through deploys to OCI. (Terraform validates; release + live OCI apply not yet exercised: needs a pushed repo and a tenancy. Walk-through in `docs/deploy-oci.md`.)
 
 ### M10 — Docs & polish
 - [ ] README: problem, 60-second demo GIF, architecture diagram, quick start, comparison table (honest)

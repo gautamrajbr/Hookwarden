@@ -18,6 +18,8 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(0).max(65535).default(8080),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  /** Where the master key comes from: `local` (env) or `oci-vault` (wrapped key unwrapped by KMS). */
+  KEY_PROVIDER: z.enum(['local', 'oci-vault']).default('local'),
   HOOKWARDEN_MASTER_KEY: base64Key32.optional(),
   /** Comma-separated previous master keys, still accepted for decryption during rotation. */
   HOOKWARDEN_MASTER_KEY_PREVIOUS: z
@@ -48,6 +50,24 @@ const envSchema = z.object({
   ALLOW_PRIVATE_PROBES: bool.default(false),
   /** Remediations need approval by someone other than the proposer. */
   REQUIRE_TWO_PERSON_APPROVAL: bool.default(true),
+  /** oci-vault: Vault crypto endpoint and master key OCID; wrapped data keys (base64). */
+  OCI_KMS_CRYPTO_ENDPOINT: z.url().optional(),
+  OCI_KMS_KEY_ID: z.string().startsWith('ocid1.key.').optional(),
+  HOOKWARDEN_WRAPPED_KEY: z.string().min(16).optional(),
+  HOOKWARDEN_WRAPPED_KEY_PREVIOUS: z
+    .string()
+    .default('')
+    .transform((v) =>
+      v
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  OCI_AUTH: z
+    .enum(['instance_principal', 'resource_principal', 'config_file'])
+    .default('instance_principal'),
+  OCI_CONFIG_FILE: z.string().optional(),
+  OCI_CONFIG_PROFILE: z.string().optional(),
   /**
    * Delivered events older than this are purged (DLQ and undelivered events are kept). Must stay
    * above the longest gap-detector lookback (7 days) so dedupe still sees what it compares against.
@@ -81,7 +101,23 @@ export class ConfigError extends Error {
 
 /** Parse and validate configuration from an env-like record. Throws ConfigError listing every problem. */
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
-  const result = envSchema.safeParse(env);
+  const result = envSchema
+    .superRefine((c, ctx) => {
+      if (c.KEY_PROVIDER !== 'oci-vault') return;
+      for (const k of [
+        'OCI_KMS_CRYPTO_ENDPOINT',
+        'OCI_KMS_KEY_ID',
+        'HOOKWARDEN_WRAPPED_KEY',
+      ] as const) {
+        if (!c[k])
+          ctx.addIssue({
+            code: 'custom',
+            path: [k],
+            message: 'required when KEY_PROVIDER=oci-vault',
+          });
+      }
+    })
+    .safeParse(env);
   if (!result.success) {
     throw new ConfigError(
       result.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`),

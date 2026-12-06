@@ -1,0 +1,11 @@
+region           = "ap-mumbai-1"
+tenancy_ocid     = "ocid1.tenancy.oc1..aaaa"
+compartment_ocid = "ocid1.compartment.oc1..aaaa"
+hookwarden_image = "ghcr.io/<owner>/hookwarden:0.1.0"
+public_hostname  = "hooks.example.com"
+database_mode    = "self_hosted" # or "managed"
+
+# TLS for the load balancer (full chain + key, PEM). Leave unset to test over HTTP only.
+# Pass them through the environment, not this file:
+#   export TF_VAR_tls_certificate_pem="$(cat fullchain.pem)"
+#   export TF_VAR_tls_private_key_pem="$(cat privkey.pem)"
