@@ -3,6 +3,7 @@ import { z, ZodError, type ZodType } from 'zod';
 import { EndpointValidationError } from '../endpoints/repo.ts';
 import type { Actor } from '../ops/audit.ts';
 import { OpsError } from '../ops/errors.ts';
+import { FlowValidationError } from '../flows/schema.ts';
 import { authenticate, roleAllows, type AuthContext, type Role } from './auth.ts';
 
 export type AuthedActor = Actor & { via: 'token' | 'session'; tokenId: string };
@@ -91,6 +92,9 @@ export function registerRoutes(
       return problem(reply, 400, 'validation_error', 'request validation failed', {
         issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
       });
+    }
+    if (err instanceof FlowValidationError) {
+      return problem(reply, 400, 'invalid_flow', err.message, { issues: err.issues });
     }
     if (err instanceof EndpointValidationError)
       return problem(reply, 400, 'validation_error', err.message);

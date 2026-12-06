@@ -146,6 +146,10 @@ pre {
   font-size: 12px;
   border: 1px solid var(--line);
 }
+.pill.ok,
+.pill.pass,
+.pill.completed,
+.pill.auto_resolved,
 .pill.succeeded,
 .pill.delivered,
 .pill.success,
@@ -154,6 +158,9 @@ pre {
   color: var(--ok);
   border-color: #275e43;
 }
+.pill.violated,
+.pill.fail,
+.pill.critical,
 .pill.dead,
 .pill.failed,
 .pill.disabled,
@@ -165,6 +172,10 @@ pre {
   color: var(--bad);
   border-color: #6b2b27;
 }
+.pill.in_flight,
+.pill.manual_check,
+.pill.warning,
+.pill.error,
 .pill.retrying,
 .pill.pending,
 .pill.in_progress,
@@ -249,4 +260,20 @@ dl {
 }
 dt {
   color: var(--muted);
+}
+
+.steps {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 8px 0 16px;
+}
+.steps .step {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 160px;
+}
+.steps .step .k {
+  font-weight: 600;
 }

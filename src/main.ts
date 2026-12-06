@@ -6,6 +6,8 @@ import { parseRedactKeys } from './ops/redact.ts';
 import { createPool } from './db/pool.ts';
 import { DeliveryWorker } from './delivery/worker.ts';
 import { gapSweepTask } from './gaps/ops.ts';
+import { FlowChecker, flowDiscoverTask, type EngineDeps } from './flows/engine.ts';
+import { ProbeRunner } from './flows/probes.ts';
 import { Scheduler } from './scheduler/runner.ts';
 import { createLogger } from './observability/logger.ts';
 
@@ -73,17 +75,37 @@ async function main(): Promise<void> {
     : null;
 
   const runScheduler = config.HOOKWARDEN_ROLE === 'scheduler' || config.HOOKWARDEN_ROLE === 'all';
-  const scheduler = runScheduler
-    ? new Scheduler({
-        pool,
-        logger: logger.child({ component: 'scheduler' }),
-        tasks: [gapSweepTask({ pool, box, logger: logger.child({ component: 'gaps' }) })],
-      })
+  const redactKeys = parseRedactKeys(config.REDACT_KEYS);
+  const probes =
+    runScheduler || serveIngest
+      ? new ProbeRunner({
+          pool,
+          box,
+          logger: logger.child({ component: 'probes' }),
+          allowPrivate: config.ALLOW_PRIVATE_PROBES,
+          allowHttp: config.ALLOW_HTTP_DESTINATIONS || config.ALLOW_PRIVATE_PROBES,
+        })
+      : null;
+  const engine: EngineDeps | null = probes
+    ? { pool, logger: logger.child({ component: 'flows' }), probes, redactKeys }
     : null;
+  const scheduler =
+    runScheduler && engine
+      ? new Scheduler({
+          pool,
+          logger: logger.child({ component: 'scheduler' }),
+          tasks: [
+            gapSweepTask({ pool, box, logger: logger.child({ component: 'gaps' }) }),
+            flowDiscoverTask(engine),
+          ],
+        })
+      : null;
+  const checker = runScheduler && engine ? new FlowChecker(engine) : null;
 
   const readinessChecks: Record<string, () => boolean> = {};
   if (worker) readinessChecks.delivery_worker = () => worker.healthy();
   if (scheduler) readinessChecks.scheduler = () => scheduler.healthy();
+  if (checker) readinessChecks.flow_checker = () => checker.healthy();
 
   const app = buildServer({
     pool,
@@ -97,7 +119,8 @@ async function main(): Promise<void> {
         allowUnsigned: config.ALLOW_UNSIGNED_ENDPOINTS,
         allowHttp: config.ALLOW_HTTP_DESTINATIONS,
         allowPrivateReplay: config.ALLOW_PRIVATE_REPLAY,
-        redactKeys: parseRedactKeys(config.REDACT_KEYS),
+        redactKeys,
+        ...(engine && { engine }),
         secureCookies: !config.INSECURE_COOKIES,
       },
       ingest: {
@@ -117,6 +140,10 @@ async function main(): Promise<void> {
     scheduler.start();
     stoppers.push(() => scheduler.stop());
   }
+  if (checker) {
+    checker.start();
+    stoppers.push(() => checker.stop());
+  }
 
   await app.listen({ host: config.HOST, port: config.PORT });
   logger.info({ role: config.HOOKWARDEN_ROLE }, 'hookwarden started');
@@ -135,6 +162,7 @@ async function main(): Promise<void> {
       // Stop background loops first (they stop claiming new work), then the HTTP server, then the pool.
       await Promise.allSettled(stoppers.map((s) => s()));
       await app.close();
+      await probes?.close();
       await pool.end();
       logger.info('shutdown complete');
       process.exit(0);
