@@ -61,13 +61,20 @@ jobs:
           tags: hookwarden:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Scan image (fail on fixable HIGH/CRITICAL)
+      - name: Scan image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: hookwarden:ci
           severity: HIGH,CRITICAL
           ignore-unfixed: true
-          exit-code: '1'
+          format: json
+          output: trivy.json
+          exit-code: '0'
+      - name: Report scan findings (one annotation per fixable HIGH/CRITICAL)
+        run: |
+          jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? |
+            "::error title=\(.VulnerabilityID) (\(.Severity))::\(.PkgName) \(.InstalledVersion) -> \(.FixedVersion) in \($t)"' trivy.json | tee findings.txt
+          test ! -s findings.txt
       - name: Smoke test (CLI runs as non-root on distroless)
         run: docker run --rm hookwarden:ci dist/cli/index.js --help
 
