@@ -40,7 +40,7 @@ jobs:
       - run: npm run test:integration
       - run: npm run test:e2e
       - run: npm run build
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
       - name: Go receiver example (docs/integration-guide.md)
