@@ -6,7 +6,7 @@
 
 ARG NODE_VERSION=24
 
-FROM node:${NODE_VERSION}-bookworm-slim AS build
+FROM node:${NODE_VERSION}-trixie-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 # No install scripts: nothing in the production tree needs them (supply-chain hardening).
@@ -15,7 +15,7 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev --ignore-scripts
 
-FROM gcr.io/distroless/nodejs${NODE_VERSION}-debian12:nonroot
+FROM gcr.io/distroless/nodejs${NODE_VERSION}-debian13:nonroot
 WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \

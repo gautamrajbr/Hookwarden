@@ -953,7 +953,7 @@ Services:
 
 ### 14.1 Docker
 
-- Multi-stage `Dockerfile`: `node:24` build → `gcr.io/distroless/nodejs24-debian12:nonroot` runtime (or `node:24-slim` + non-root if distroless not available). Healthcheck uses `/healthz`.
+- Multi-stage `Dockerfile`: `node:24` build → `gcr.io/distroless/nodejs24-debian13:nonroot` runtime (or `node:24-slim` + non-root if distroless not available). Healthcheck uses `/healthz`.
 - `docker-compose.yml`: postgres:17, `migrate` (one-shot), `api`, `worker` (×2), `scheduler`.
 - `docker-compose.sandbox.yml`: adds mock-psp, mock-store (+ its db), flaky-3pl, traffic, prometheus, grafana, jaeger.
 
