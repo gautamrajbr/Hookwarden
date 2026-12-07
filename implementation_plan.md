@@ -1085,9 +1085,9 @@ Each milestone: code + tests + docs for that part, ends with `npm run typecheck 
 - **Done when:** tagged release produces image; Terraform validates; doc walk-through deploys to OCI. (Terraform validates; release + live OCI apply not yet exercised: needs a pushed repo and a tenancy. Walk-through in `docs/deploy-oci.md`.)
 
 ### M10 — Docs & polish
-- [ ] README: problem, 60-second demo GIF, architecture diagram, quick start, comparison table (honest)
-- [ ] `docs/architecture.md`, `integration-guide.md` (verify Standard Webhooks in Node/Python/Go), `flows.md`, `operations.md`, `security.md` (threat model), ADRs (Postgres-only queue, read-only reconciler, natural-key dedupe, no auto-fix)
-- [ ] SECURITY.md, CONTRIBUTING.md, CHANGELOG, issue templates
+- [x] README: problem, 60-second demo (real `npm run demo` transcript instead of GIF), architecture diagram, quick start, comparison table (honest)
+- [x] `docs/architecture.md`, `integration-guide.md` (verify Standard Webhooks in Node/Python/Go), `flows.md`, `operations.md`, `security.md` (threat model), ADRs (Postgres-only queue, read-only reconciler, natural-key dedupe, no auto-fix)
+- [x] SECURITY.md, CONTRIBUTING.md, CHANGELOG, issue templates
 - **Done when:** a stranger can clone, run demo, and understand in 5 minutes.
 
 ### M11 — State Attestation Protocol (§20)

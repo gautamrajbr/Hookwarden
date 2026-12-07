@@ -1,0 +1,10 @@
+{
+  "secret": "whsec_BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+  "headers": {
+    "webhook-id": "01a24d4c-97c7-7001-9538-79e008c0aa57",
+    "webhook-timestamp": "1796000000",
+    "webhook-signature": "v1,dIdR4FQTXklz2hkKPno29JU8tFconj3Vq5K0RcqVaos="
+  },
+  "body": "{\"event\":\"payment.captured\",\"amount\":54900}",
+  "now": 1796000100
+}

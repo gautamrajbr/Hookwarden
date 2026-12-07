@@ -19,7 +19,8 @@ export default tseslint.config(
     },
   },
   {
-    files: ['eslint.config.js'],
+    // Plain-JS examples published in the docs: lint without type information.
+    files: ['eslint.config.js', 'examples/**/*.mjs'],
     ...tseslint.configs.disableTypeChecked,
   },
   {

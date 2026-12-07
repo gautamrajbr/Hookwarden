@@ -84,7 +84,7 @@ say(
 w.store.setChaos({ down: false });
 await drain();
 ok(
-  `shop is back: all delivered, each exactly once (duplicates seen by shop: ${w.store.received.duplicates})`,
+  `shop is back: all delivered; it processed each one once (duplicates it had to skip: ${w.store.received.duplicates})`,
 );
 
 title('The PSP silently stops sending webhooks');
