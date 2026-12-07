@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createTestDb } from '../helpers/pg.ts';
@@ -16,6 +17,8 @@ describe.skipIf(process.platform === 'win32')('graceful shutdown', () => {
         PORT: '0',
         LOG_LEVEL: 'info',
         HOOKWARDEN_ROLE: 'api',
+        HOOKWARDEN_MASTER_KEY: randomBytes(32).toString('base64'),
+        METRICS_PORT: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
