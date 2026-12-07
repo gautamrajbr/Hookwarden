@@ -226,6 +226,7 @@ export class World {
         allowPrivateReplay: true,
         redactKeys: DEFAULT_REDACT_KEYS,
         secureCookies: false,
+        ...(opts.now && { now: opts.now }),
         engine: { pool, logger, probes: probesForApi, ...(opts.now && { now: opts.now }) },
         remediation: { twoPersonRule: true, env, allowHttp: true, allowPrivate: true },
       },

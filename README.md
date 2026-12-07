@@ -1,21 +1,47 @@
+<div align="center">
+
+<img src="docs/images/logo.svg" width="84" height="84" alt="Hookwarden logo" />
+
 # Hookwarden
 
 **Production invariants as code.**
 
 Unit tests check your code before deploy. Hookwarden checks reality after deploy.
 
+[![CI](https://github.com/gautamrajbr/Hookwarden/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gautamrajbr/Hookwarden/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/gautamrajbr/Hookwarden/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/gautamrajbr/Hookwarden/actions/workflows/codeql.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Node.js 24](https://img.shields.io/badge/node-24-339933?logo=nodedotjs&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+![PostgreSQL only](https://img.shields.io/badge/PostgreSQL-only-4169E1?logo=postgresql&logoColor=white)
+
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Tech stack](#tech-stack) ·
+[Guarantees](#guarantees-and-the-tests-behind-them) · [Docs](#documentation)
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/evidence-timeline-light.png" />
+  <img src="docs/images/evidence-timeline.png" width="900" alt="Evidence timeline of one order: five steps, one violation that was remediated after two-person approval, and every probe result" />
+</picture>
+
+</div>
+
+## What it is
+
 You declare the business rules your systems must always satisfy, for example _"every paid order has
 a supplier order within 15 minutes, and the money matches"_. Hookwarden checks them continuously
 across your database, your payment provider and your partners' APIs:
 
-- Grace windows, so normal async lag is not an alarm.
-- An evidence timeline behind every verdict.
-- Fixes only through human-approved, signed requests to your app.
+- **Grace windows**, so normal async lag is not an alarm.
+- **An evidence timeline** behind every verdict: what was probed, when, and what came back.
+- **Fixes only through human-approved, signed requests** to your app. Nothing is changed
+  automatically.
 
 To make sure it never judges on incomplete data, it also includes a **reliable webhook inbox that
 notices when webhooks are missing** and recovers them from the provider's API.
 
-TypeScript · Node.js 24 · PostgreSQL only (no Redis, no Kafka) · Apache-2.0
+One TypeScript service, one Postgres database. No Redis, no Kafka, no SaaS.
 
 ## The failures it catches
 
@@ -28,10 +54,10 @@ TypeScript · Node.js 24 · PostgreSQL only (no Redis, no Kafka) · Apache-2.0
 | A refund made in the provider dashboard (nobody told the shop)          | A watched money-parity step breaks _after_ it had passed, and is reported as such.                                                                                               |
 | Shipping takes 40 h against a 48 h promise                              | Nothing. That is lag, not a failure.                                                                                                                                             |
 
-## See it in a minute
+## Quick start
 
 ```sh
-git clone <this repo> && cd hookwarden
+git clone https://github.com/gautamrajbr/Hookwarden.git && cd Hookwarden
 npm install
 npm run demo
 ```
@@ -66,10 +92,41 @@ grace windows of minutes pass instantly. This is real output:
      (held before; broke after it was satisfied)
 ```
 
-Afterwards the UI stays up (URL and admin token are printed), so you can browse evidence timelines,
-violations, gaps and alerts. `npm run sandbox` runs the same world in real time with live traffic
-and prints commands to break things. To add Prometheus, Grafana and Jaeger, use
-`docker compose -f docker-compose.sandbox.yml up`.
+Afterwards the UI stays up at `http://127.0.0.1:8080/ui` (the admin token is printed).
+
+| Goal                                      | Command                                                                |
+| ----------------------------------------- | ---------------------------------------------------------------------- |
+| Guided demo (above)                       | `npm run demo`                                                         |
+| Live traffic, break things yourself       | `npm run sandbox`                                                      |
+| Same, plus Prometheus, Grafana and Jaeger | `docker compose -f docker-compose.sandbox.yml up`                      |
+| Production on one host                    | `cp .env.example .env` (set keys), then `docker compose up -d --build` |
+| Oracle Cloud                              | [docs/deploy-oci.md](docs/deploy-oci.md) (Terraform)                   |
+| Development                               | `npm run db:dev` (embedded Postgres), `npm run migrate`, `npm run dev` |
+
+Then connect a provider with the CLI:
+
+```sh
+hookwarden token create --name me --role admin
+hookwarden endpoint create --slug razorpay-live --provider razorpay --secret-env RZP_WEBHOOK_SECRET
+hookwarden destination add --endpoint razorpay-live --url https://app.example.com/webhooks
+hookwarden flow upload examples/flows/order_fulfillment.yaml --activate
+```
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/dashboard.png" alt="Dashboard: open violations, gaps, delivery queue health" /></td>
+    <td width="50%"><img src="docs/images/gaps.png" alt="Gaps: webhooks the provider sent according to its API but that never arrived, and their recovery" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Dashboard</b>: reconciliation and delivery health at a glance</sub></td>
+    <td align="center"><sub><b>Gaps</b>: webhooks that never arrived, found from the provider's API and recovered</sub></td>
+  </tr>
+</table>
+
+The UI is server-rendered HTML with no JavaScript and a strict Content Security Policy. It follows
+your system's light or dark theme.
 
 ## How it works
 
@@ -85,6 +142,20 @@ flowchart LR
   ENG -- violations --> OPS[Alerts · approved remediation]
   OPS -- signed request --> APP
 ```
+
+1. **Ingest:** verify the signature on the raw bytes, commit the event and its delivery jobs in one
+   transaction, and only then answer `2xx`. A database failure answers `503`, so the provider
+   retries.
+2. **Deliver:** workers claim jobs with `FOR UPDATE SKIP LOCKED`, hold a lease, and write results
+   only while they still own the lease (fencing). Standard Webhooks signatures, backoff with
+   jitter, circuit breaker, DLQ.
+3. **Find gaps:** a read-only sweeper lists the provider's payments and refunds, derives which
+   webhooks must exist, and recovers the missing ones under the same natural key, so a late real
+   webhook is a duplicate rather than a second delivery.
+4. **Check invariants:** each flow's anchor query discovers new entities, probes check every step
+   against its grace window, and changes are written to an evidence timeline.
+5. **Act:** violations raise alerts (Slack or signed webhooks). Fixes are proposed, approved by a
+   second person, and executed by your app with an idempotency key.
 
 A flow is a versioned YAML file:
 
@@ -119,7 +190,24 @@ steps:
 ```
 
 Full example: [examples/flows/order_fulfillment.yaml](examples/flows/order_fulfillment.yaml).
-Reference: [docs/flows.md](docs/flows.md).
+Reference: [docs/flows.md](docs/flows.md). Architecture: [docs/architecture.md](docs/architecture.md).
+
+## Tech stack
+
+| Layer                  | Choice                                                                                 | Why                                                                                                                                                        |
+| ---------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Language & runtime     | **TypeScript** (strict, `erasableSyntaxOnly`) on **Node.js 24**                        | Native type stripping: `.ts` runs directly in dev and tests, `tsc` only for the image                                                                      |
+| HTTP                   | **Fastify 5**                                                                          | Raw-body access for HMAC verification, low overhead, hooks for auth and CSP                                                                                |
+| Datastore & queue      | **PostgreSQL 17/18** via `pg`                                                          | One system for state, queue (`SKIP LOCKED`), wake-ups (`LISTEN/NOTIFY`) and leader leases (advisory locks). See [ADR 0001](docs/adr/0001-postgres-only.md) |
+| Validation & API       | **zod 4**, generated **OpenAPI 3.1**                                                   | One schema validates requests and documents the API                                                                                                        |
+| Outbound HTTP          | **undici** with pinned DNS                                                             | SSRF checks on the resolved IP, no DNS rebinding, no redirects                                                                                             |
+| Crypto                 | Node `crypto`: AES-256-GCM, HMAC-SHA256; **OCI Vault** (optional)                      | Envelope encryption of stored secrets; Standard Webhooks signing                                                                                           |
+| Observability          | **pino**, **prom-client**, **OpenTelemetry**                                           | JSON logs with redaction, Prometheus metrics, traces across the durable queue                                                                              |
+| Operator UI            | Server-rendered HTML + CSS                                                             | No frontend build, no JavaScript, `default-src 'none'` CSP                                                                                                 |
+| CLI                    | **commander**                                                                          | `hookwarden migrate`, tokens, endpoints, flows, keys                                                                                                       |
+| Testing                | **vitest** + **embedded-postgres**                                                     | 300+ unit and integration tests and 12 fault-injection E2E scenarios on real Postgres                                                                      |
+| Quality & supply chain | ESLint (`strictTypeChecked`), Prettier, CodeQL, Trivy, Dependabot                      | Every PR is linted, type-checked, tested, scanned                                                                                                          |
+| Delivery               | **Docker** (distroless, non-root), Compose, **Terraform** (OCI), GitHub Actions → GHCR | Multi-arch images with SBOM and build provenance                                                                                                           |
 
 ## Guarantees, and the tests behind them
 
@@ -142,26 +230,10 @@ for locking or transactions).
 | Lag within the grace window is never a violation                                                                         | E12      |
 
 Delivery is **at least once**. Receivers dedupe on the stable `webhook-id`
-([integration guide](docs/integration-guide.md)).
+([integration guide](docs/integration-guide.md), with verification code for Node, Python and Go).
 
-## Quick start
-
-| Goal                               | Command                                                                |
-| ---------------------------------- | ---------------------------------------------------------------------- |
-| Guided demo                        | `npm run demo`                                                         |
-| Everything live, break it yourself | `npm run sandbox`                                                      |
-| Production on one host             | `cp .env.example .env` (set keys), then `docker compose up -d --build` |
-| Oracle Cloud                       | [docs/deploy-oci.md](docs/deploy-oci.md) (Terraform)                   |
-| Development                        | `npm run db:dev` (embedded Postgres), `npm run migrate`, `npm run dev` |
-
-Then, with the CLI:
-
-```sh
-hookwarden token create --name me --role admin
-hookwarden endpoint create --slug razorpay-live --provider razorpay --secret-env RZP_WEBHOOK_SECRET
-hookwarden destination add --endpoint razorpay-live --url https://app.example.com/webhooks
-hookwarden flow upload examples/flows/order_fulfillment.yaml --activate
-```
+On a laptop, one process measured about 700–860 durable ingests/s and about 1,100 deliveries/s
+([benchmarks](docs/benchmarks.md)).
 
 ## Compared with
 
@@ -174,13 +246,30 @@ hookwarden flow upload examples/flows/order_fulfillment.yaml --activate
 
 Hookwarden is not a ledger, not a workflow engine and not a hosted service. It doesn't fix things
 on its own, and it is not built for millions of events per second
-([ADR 0001](docs/adr/0001-postgres-only.md)). On a laptop, one process measured about 700–860
-durable ingests/s and about 1,100 deliveries/s ([benchmarks](docs/benchmarks.md)).
+([ADR 0001](docs/adr/0001-postgres-only.md)).
+
+## Project layout
+
+```
+src/
+  ingest/        /in/:slug, provider signature adapters, commit-before-ack
+  delivery/      SKIP LOCKED worker, leases + fencing, signing, SSRF-safe sender, circuit breaker
+  gaps/          provider client with rate budget, expected-event derivation, sweeper
+  flows/         flow schema, probes, pure evaluator, discovery + checker engine
+  alerts/        alert reconciler, Slack and webhook channels
+  remediation/   propose → approve → signed delivery
+  api/ ui/ auth/ operator REST API (OpenAPI), server-rendered UI, tokens and RBAC
+  crypto/        AES-256-GCM secret box, key providers (local, OCI Vault), rotation
+  observability/ logs, metrics, tracing
+sandbox/         mock PSP, shop and 3PL; demo and sandbox entry points
+test/            unit, integration and E2E suites
+deploy/          Grafana/Prometheus config, Terraform for OCI
+```
 
 ## Status
 
-Pre-1.0. Built milestone by milestone with tests at each step; see
-[implementation_plan.md](implementation_plan.md).
+Pre-1.0. Built milestone by milestone, with tests at each step
+([implementation plan](implementation_plan.md)).
 
 Not built yet:
 
@@ -190,20 +279,22 @@ Not built yet:
 - **Email alerts.** There is no email channel yet. Use Slack, or a signed webhook into your mailer.
 - **State Attestation Protocol.** A planned open standard for signed, read-only partner state is
   designed but not implemented.
-- **Untested paths.** The Docker image build, the release workflow and a live OCI deploy have not
-  run yet. They are written, and Terraform validates.
+- **Untested paths.** The release workflow and a live OCI deploy have not run yet. They are
+  written, and Terraform validates.
 
 ## Documentation
 
-- [Integration guide](docs/integration-guide.md): verify deliveries (Node, Python, Go), checkpoints,
-  remediation endpoint
-- [Flows](docs/flows.md): sources, probes, assertions, timing
-- [Architecture](docs/architecture.md) and [ADRs](docs/adr)
-- [Operations](docs/operations.md): config, upgrades, backups, key rotation, scaling ·
-  [Runbooks](docs/runbooks.md)
-- [Security model](docs/security.md) · [Reporting vulnerabilities](SECURITY.md)
-- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+| Topic                                                                                       | Link                                                                         |
+| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Integrate your app: verify deliveries (Node, Python, Go), checkpoints, remediation endpoint | [docs/integration-guide.md](docs/integration-guide.md)                       |
+| Write flows: sources, probes, assertions, timing                                            | [docs/flows.md](docs/flows.md)                                               |
+| Architecture and design decisions                                                           | [docs/architecture.md](docs/architecture.md) · [ADRs](docs/adr)              |
+| Run it: config, upgrades, backups, key rotation, scaling                                    | [docs/operations.md](docs/operations.md) · [runbooks](docs/runbooks.md)      |
+| Deploy on Oracle Cloud                                                                      | [docs/deploy-oci.md](docs/deploy-oci.md)                                     |
+| Security model and threat analysis                                                          | [docs/security.md](docs/security.md) · [report a vulnerability](SECURITY.md) |
+| Performance                                                                                 | [docs/benchmarks.md](docs/benchmarks.md)                                     |
+| Contribute                                                                                  | [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md)            |
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)

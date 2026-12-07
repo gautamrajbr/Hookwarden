@@ -39,6 +39,7 @@ import {
   type Role,
 } from '../api/auth.ts';
 import { html, raw, timeAgo, type Safe } from './html.ts';
+import { FAVICON, icon, logo, type IconName } from './icons.ts';
 
 export interface UiDeps {
   pool: Pool;
@@ -49,6 +50,8 @@ export interface UiDeps {
   redactKeys: readonly string[];
   box: SecretBox;
   remediation?: RemediationPolicy;
+  /** Clock for relative times ("5m ago"); the sandbox passes its simulated clock. */
+  now?: () => number;
 }
 
 const CSS = readFileSync(new URL('./static/app.css', import.meta.url), 'utf8');
@@ -88,6 +91,7 @@ function cookie(
 }
 
 export function registerUi(app: FastifyInstance, d: UiDeps): void {
+  const ago = (t: Date | null): string => timeAgo(t, (d.now ?? Date.now)());
   void app.register((ui, _opts, done) => {
     ui.addContentTypeParser(
       'application/x-www-form-urlencoded',
@@ -178,10 +182,16 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
           'Sign in',
           null,
           html`<div class="login card">
-            <h1>Hookwarden</h1>
-            <p class="muted">
-              Production invariants as code. Paste an API token (create one with
-              <code>hookwarden token create --name you --role admin</code>).
+            <div class="logo">
+              ${logo()}
+              <div>
+                <h1>Sign in to Hookwarden</h1>
+                <span class="muted">Production invariants as code</span>
+              </div>
+            </div>
+            <p>
+              Paste an API token. Create one with
+              <code>hookwarden token create --name you --role admin</code>.
             </p>
             ${err ? html`<div class="flash err">Invalid or revoked token.</div>` : ''}
             <form method="post" action="/ui/login">
@@ -237,8 +247,8 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
       '/ui',
       guard('viewer', async (_req, _reply, actor, csrf) => {
         const s = await getStats(d.pool);
-        const card = (n: number | string, l: string, href?: string): Safe =>
-          html`<div class="card">
+        const card = (n: number | string, l: string, href?: string, tone?: 'bad' | 'warn'): Safe =>
+          html`<div class="card ${typeof n === 'number' && n > 0 ? (tone ?? '') : ''}">
             <div class="n">${href ? html`<a href="${href}">${n}</a>` : n}</div>
             <div class="l">${l}</div>
           </div>`;
@@ -246,17 +256,21 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
           'Dashboard',
           { actor, csrf, nav: 'dash' },
           html`<h1>Dashboard</h1>
+            <h2>Reconciliation</h2>
             <div class="cards">
-              ${card(s.eventsLastHour, 'events · last hour', '/ui/events')}
-              ${card(s.eventsLast24h, 'events · 24h', '/ui/events')}
-              ${card(s.jobs.pending + s.jobs.retrying, 'queued deliveries')}
-              ${card(s.jobs.in_progress, 'in flight')}
-              ${card(s.dlqSize, 'dead-letter queue', '/ui/dlq')}
-              ${card(s.oldestDueJobAgeSec === null ? '—' : `${s.oldestDueJobAgeSec}s`, 'oldest due job')}
-              ${card(s.openCircuits, 'open circuits', '/ui/endpoints')}
-              ${card(s.rejectedLast24h, 'rejected · 24h')}
-              ${card(s.openGaps, 'missing webhooks (gaps)', '/ui/gaps')}
-              ${card(s.openViolations, 'open invariant violations', '/ui/violations')}
+              ${card(s.openViolations, 'Open invariant violations', '/ui/violations', 'bad')}
+              ${card(s.openGaps, 'Missing webhooks (gaps)', '/ui/gaps', 'bad')}
+            </div>
+            <h2>Ingest &amp; delivery</h2>
+            <div class="cards">
+              ${card(s.eventsLastHour, 'Events · last hour', '/ui/events')}
+              ${card(s.eventsLast24h, 'Events · last 24 h', '/ui/events')}
+              ${card(s.jobs.pending + s.jobs.retrying, 'Queued deliveries')}
+              ${card(s.jobs.in_progress, 'In flight')}
+              ${card(s.dlqSize, 'Dead-letter queue', '/ui/dlq', 'bad')}
+              ${card(s.oldestDueJobAgeSec === null ? '—' : `${s.oldestDueJobAgeSec}s`, 'Oldest due job')}
+              ${card(s.openCircuits, 'Open circuits', '/ui/endpoints', 'warn')}
+              ${card(s.rejectedLast24h, 'Rejected requests · 24 h', undefined, 'warn')}
             </div>`,
         );
       }),
@@ -308,7 +322,7 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
               ${res.items.map(
                 (e) =>
                   html`<tr>
-                    <td title="${e.receivedAt}">${timeAgo(e.receivedAt)}</td>
+                    <td title="${e.receivedAt}">${ago(e.receivedAt)}</td>
                     <td>${e.endpointSlug}</td>
                     <td class="mono">${e.eventType ?? '—'}</td>
                     <td>${pill(e.source)}</td>
@@ -356,7 +370,7 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
                   <dt>Source</dt>
                   <dd>${pill(ev.source)}</dd>
                   <dt>Received</dt>
-                  <dd>${ev.receivedAt} (${timeAgo(ev.receivedAt)})</dd>
+                  <dd>${ev.receivedAt} (${ago(ev.receivedAt)})</dd>
                   <dt>Dedupe key</dt>
                   <dd class="mono">${ev.dedupeKey}</dd>
                   <dt>Provider id</dt>
@@ -410,7 +424,7 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
                     <span class="muted"
                       >attempts ${j.attemptCount}/${j.maxAttempts} · by ${j.createdBy}</span
                     >
-                    ${j.state === 'retrying' ? html`<span class="muted">next ${timeAgo(j.nextAttemptAt)}</span>` : ''}
+                    ${j.state === 'retrying' ? html`<span class="muted">next ${ago(j.nextAttemptAt)}</span>` : ''}
                   </div>
                   ${j.lastError ? html`<p class="muted">last error: ${j.lastError}</p>` : ''}
                   <table>
@@ -427,7 +441,7 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
                       (a) =>
                         html`<tr>
                           <td>${a.attemptNo}</td>
-                          <td title="${a.startedAt}">${timeAgo(a.startedAt)}</td>
+                          <td title="${a.startedAt}">${ago(a.startedAt)}</td>
                           <td>${pill(a.outcome)}</td>
                           <td>${a.statusCode ?? '—'}</td>
                           <td>${a.durationMs ?? '—'} ms</td>
@@ -522,7 +536,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
               ${res.items.map(
                 (j) =>
                   html`<tr>
-                    <td>${timeAgo(j.updatedAt)}</td>
+                    <td>${ago(j.updatedAt)}</td>
                     <td>${j.endpointSlug}</td>
                     <td class="mono">
                       <a href="/ui/events/${j.eventId}">${j.eventType ?? '…' + short(j.eventId)}</a>
@@ -600,7 +614,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
             </p>
             ${conns.map(
               (c) =>
-                html`${c.webhooksSuspectedSince ? html`<div class="flash err">Provider webhooks for <b>${c.name}</b> look disabled since ${timeAgo(c.webhooksSuspectedSince)}: events exist at the provider but are not arriving. Check the webhook settings in the provider dashboard.</div>` : ''}`,
+                html`${c.webhooksSuspectedSince ? html`<div class="flash err">Provider webhooks for <b>${c.name}</b> look disabled since ${ago(c.webhooksSuspectedSince)}: events exist at the provider but are not arriving. Check the webhook settings in the provider dashboard.</div>` : ''}`,
             )}
             <table>
               <tr>
@@ -619,9 +633,9 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
                     <td>${c.name}</td>
                     <td>${c.enabled ? 'yes' : 'no'}</td>
                     <td>${c.autoRecover ? 'yes' : 'no'}</td>
-                    <td>${c.sweptUntil ? timeAgo(c.sweptUntil) : '—'}</td>
-                    <td>${c.lastRunAt ? timeAgo(c.lastRunAt) : '—'} ${pill(c.lastStatus)}</td>
-                    <td>${c.lastPassCompletedAt ? timeAgo(c.lastPassCompletedAt) : '—'}</td>
+                    <td>${c.sweptUntil ? ago(c.sweptUntil) : '—'}</td>
+                    <td>${c.lastRunAt ? ago(c.lastRunAt) : '—'} ${pill(c.lastStatus)}</td>
+                    <td>${c.lastPassCompletedAt ? ago(c.lastPassCompletedAt) : '—'}</td>
                     <td>
                       ${c.throttleFactor === null ? '—' : `${Math.round(c.throttleFactor * 100)}%`}
                     </td>
@@ -661,7 +675,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
               ${res.items.map(
                 (g) =>
                   html`<tr>
-                    <td>${timeAgo(g.detectedAt)}</td>
+                    <td>${ago(g.detectedAt)}</td>
                     <td>${g.connection}</td>
                     <td class="mono">${g.expectedEventType}</td>
                     <td class="mono">${g.entityId}</td>
@@ -784,10 +798,10 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
                   html`<tr>
                     <td class="mono"><a href="/ui/instances/${i.id}">${i.anchorKey}</a></td>
                     <td>${i.flow} v${i.version}</td>
-                    <td>${timeAgo(i.startedAt)}</td>
+                    <td>${ago(i.startedAt)}</td>
                     <td>${i.stepsDone}/${i.stepsTotal}</td>
                     <td>${pill(i.state)} ${i.hasViolation ? pill('violated') : ''}</td>
-                    <td>${i.state === 'active' ? timeAgo(i.nextCheckAt) : '—'}</td>
+                    <td>${i.state === 'active' ? ago(i.nextCheckAt) : '—'}</td>
                   </tr>`,
               )}
               ${
@@ -858,7 +872,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
             ${rems.map(
               (r) =>
                 html`<tr>
-                  <td>${timeAgo(r.createdAt)}</td>
+                  <td>${ago(r.createdAt)}</td>
                   <td class="mono">${r.action}</td>
                   <td>${r.stepKey}</td>
                   <td>
@@ -911,17 +925,17 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
           { actor, csrf, nav: 'flows' },
           html`<h1>${i.flow} <span class="mono">${i.anchorKey}</span></h1>
             <p>
-              ${pill(i.state)} started ${timeAgo(i.startedAt)} · v${i.version} · closes
-              ${timeAgo(i.closesAt)}
+              ${pill(i.state)} started ${ago(i.startedAt)} · v${i.version} · closes
+              ${ago(i.closesAt)}
             </p>
             <div class="steps">
               ${i.steps.map(
                 (s) =>
-                  html`<div class="step">
+                  html`<div class="step ${s.status}">
                     <div class="k">${s.key}</div>
                     <div>${pill(s.status)}</div>
                     <div class="muted">
-                      ${s.deadlineAt ? html`deadline ${timeAgo(s.deadlineAt)}` : 'not eligible yet'}
+                      ${s.deadlineAt ? html`deadline ${ago(s.deadlineAt)}` : 'not eligible yet'}
                     </div>
                     ${s.lastDetail ? html`<div class="muted">${s.lastDetail}</div>` : ''}
                   </div>`,
@@ -944,7 +958,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
                     <td>${v.stepKey}</td>
                     <td>${pill(v.kind)}</td>
                     <td>${pill(v.severity)}</td>
-                    <td>${timeAgo(v.openedAt)}</td>
+                    <td>${ago(v.openedAt)}</td>
                     <td class="muted">${v.detail ?? ''}</td>
                     <td>
                       ${v.closedAt ? html`${v.closeReason ?? ''} <span class="muted">by ${v.closedBy ?? '?'}</span>` : pill('open')}
@@ -975,7 +989,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
               ${i.evidence.map(
                 (e) =>
                   html`<tr>
-                    <td>${timeAgo(e.at)}</td>
+                    <td>${ago(e.at)}</td>
                     <td>${e.stepKey}</td>
                     <td class="mono">${e.probe}</td>
                     <td>${pill(e.outcome)}</td>
@@ -1034,7 +1048,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
               ${res.items.map(
                 (v) =>
                   html`<tr>
-                    <td>${timeAgo(v.openedAt)}</td>
+                    <td>${ago(v.openedAt)}</td>
                     <td>${v.flow}</td>
                     <td class="mono"><a href="/ui/instances/${v.instanceId}">${v.anchorKey}</a></td>
                     <td>${v.stepKey} ${v.kind === 'manual_check' ? pill('manual_check') : ''}</td>
@@ -1130,14 +1144,14 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
           html`${items.map(
             (a) =>
               html`<tr>
-                <td>${timeAgo(a.openedAt)}</td>
+                <td>${ago(a.openedAt)}</td>
                 <td>${pill(a.severity)}</td>
                 <td>
                   ${a.link ? html`<a href="${a.link}">${a.title}</a>` : a.title}
                   <div class="muted">${a.detail}</div>
                 </td>
                 <td>
-                  ${a.resolvedAt ? html`resolved ${timeAgo(a.resolvedAt)}` : html`sent ${a.sentCount}×`}
+                  ${a.resolvedAt ? html`resolved ${ago(a.resolvedAt)}` : html`sent ${a.sentCount}×`}
                 </td>
               </tr>`,
           )}${
@@ -1336,7 +1350,7 @@ ${ev.json !== null ? JSON.stringify(ev.json, null, 2) : (ev.textPreview ?? '')}<
               ${items.map(
                 (a) =>
                   html`<tr>
-                    <td title="${a.at}">${timeAgo(a.at)}</td>
+                    <td title="${a.at}">${ago(a.at)}</td>
                     <td>${a.actor}</td>
                     <td class="mono">${a.action}</td>
                     <td class="mono">
@@ -1359,34 +1373,69 @@ function page(
   ctx: { actor: UiActor; csrf: string; nav: string } | null,
   body: Safe,
 ): Safe {
-  const link = (href: string, key: string, label: string): Safe =>
-    html`<a href="${href}" class="${ctx?.nav === key ? 'on' : ''}">${label}</a>`;
+  const link = (href: string, key: IconName, label: string): Safe =>
+    html`<a href="${href}" class="${ctx?.nav === key ? 'on' : ''}"
+      >${icon(key)}<span>${label}</span></a
+    >`;
+  const head = html`<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>${title} · Hookwarden</title>
+    <link rel="icon" href="${FAVICON}" />
+    <link rel="stylesheet" href="/ui/static/app.css" />
+  </head>`;
+  if (!ctx) {
+    return html`<!doctype html>
+      <html lang="en">
+        ${head}
+        <body>
+          <div class="login-wrap">${body}</div>
+        </body>
+      </html>`;
+  }
   return html`<!doctype html>
     <html lang="en">
-      <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width,initial-scale=1" />
-        <title>${title} · Hookwarden</title>
-        <link rel="stylesheet" href="/ui/static/app.css" />
-      </head>
+      ${head}
       <body>
-        ${
-          ctx
-            ? html`<header>
-                <div class="brand">Hookwarden<small>invariants as code</small></div>
-                <nav>
-                  ${link('/ui', 'dash', 'Dashboard')}${link('/ui/events', 'events', 'Events')}${link('/ui/dlq', 'dlq', 'DLQ')}${link('/ui/gaps', 'gaps', 'Gaps')}${link('/ui/flows', 'flows', 'Flows')}${link('/ui/violations', 'violations', 'Violations')}${link('/ui/alerts', 'alerts', 'Alerts')}${link('/ui/endpoints', 'endpoints', 'Endpoints')}${roleAllows(ctx.actor.role, 'admin') ? link('/ui/audit', 'audit', 'Audit') : ''}
-                </nav>
-                <span class="muted">${ctx.actor.name} · ${ctx.actor.role}</span>
-                <form method="post" action="/ui/logout">
-                  <input type="hidden" name="_csrf" value="${ctx.csrf}" /><button type="submit">
-                    Sign out
-                  </button>
-                </form>
-              </header>`
-            : ''
-        }
-        <main>${body}</main>
+        <div class="shell">
+          <aside class="side">
+            <a class="brand" href="/ui"
+              >${logo()}<span>Hookwarden<small>Production invariants as code</small></span></a
+            >
+            <nav aria-label="Main">
+              <div class="group">Overview</div>
+              ${link('/ui', 'dash', 'Dashboard')}
+              <div class="group">Delivery</div>
+              ${link('/ui/events', 'events', 'Events')} ${link('/ui/dlq', 'dlq', 'Dead letters')}
+              ${link('/ui/endpoints', 'endpoints', 'Endpoints')}
+              <div class="group">Reconciliation</div>
+              ${link('/ui/gaps', 'gaps', 'Gaps')} ${link('/ui/flows', 'flows', 'Flows')}
+              ${link('/ui/violations', 'violations', 'Violations')}
+              ${link('/ui/alerts', 'alerts', 'Alerts')}
+              ${
+                roleAllows(ctx.actor.role, 'admin')
+                  ? html`<div class="group">Admin</div>
+                      ${link('/ui/audit', 'audit', 'Audit log')}`
+                  : ''
+              }
+            </nav>
+            <div class="me">
+              <span class="avatar">${ctx.actor.name.slice(0, 2)}</span>
+              <span class="who"><b>${ctx.actor.name}</b><span>${ctx.actor.role}</span></span>
+              <form method="post" action="/ui/logout">
+                <input type="hidden" name="_csrf" value="${ctx.csrf}" /><button
+                  type="submit"
+                  title="Sign out"
+                  aria-label="Sign out"
+                >
+                  ${icon('signout')}
+                </button>
+              </form>
+            </div>
+          </aside>
+          <div class="content"><main>${body}</main></div>
+        </div>
       </body>
     </html>`;
 }
