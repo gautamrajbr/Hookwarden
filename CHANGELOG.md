@@ -26,6 +26,9 @@ First public version (to be tagged 0.1.0).
 - **Alerts and remediation:** Slack and signed-webhook channels, with fire/remind/resolve handled
   by a reconciler. Remediations are proposed, then approved under the two-person rule, then sent
   as signed requests with an idempotency key.
+- **Operator accounts:** username + password sign-in for the UI (scrypt hashes, account lockout,
+  per-IP login rate limit, sessions revoked on password change), a change-password page, and
+  `hookwarden user create|set-password|role|disable|enable|unlock|list`.
 - **Operator surface:** REST API with OpenAPI 3.1, server-rendered UI (strict CSP, CSRF), CLI,
   token RBAC (viewer, operator, admin, reporter), audit log.
 - **Observability:** Prometheus metrics on a separate port, OpenTelemetry traces across the

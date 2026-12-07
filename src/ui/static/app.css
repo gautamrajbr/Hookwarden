@@ -194,6 +194,13 @@ svg.i {
   flex: 1;
   min-width: 0;
   line-height: 1.25;
+  color: var(--text);
+}
+.me .who:hover {
+  text-decoration: none;
+}
+.me .who:hover b {
+  color: var(--accent);
 }
 .me .who b {
   display: block;
@@ -227,9 +234,7 @@ svg.i {
   min-width: 0;
 }
 main {
-  max-width: 1320px;
-  margin: 0 auto;
-  padding: 28px 32px 64px;
+  padding: 28px 36px 64px;
 }
 
 /* ── Typography ────────────────────────────────────────────── */
@@ -576,6 +581,7 @@ button.danger {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 18px;
+  align-items: start;
 }
 dl {
   display: grid;
@@ -742,4 +748,35 @@ details[open] summary {
   .content {
     overflow-x: auto;
   }
+}
+
+/* ── Sign-in & account forms ───────────────────────────────── */
+
+.login form,
+form.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+form.stack input {
+  width: 100%;
+  margin: 6px 0 12px;
+}
+.login .alt {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 13px;
+}
+.login .fine {
+  margin: 18px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.5;
+}
+h2.first {
+  margin-top: 0;
+}
+.card dl {
+  margin-top: 4px;
 }

@@ -65,7 +65,7 @@ const chaos = (url: string, body: string): string =>
 console.log(`
 Hookwarden sandbox is running.
 
-  UI            ${world.url}/ui        (log in with the admin token below)
+  UI            ${world.url}/ui        (username ${world.login.username}, password ${world.login.password})
   API           ${world.url}/api/v1    (Authorization: Bearer <token>)
   Metrics       ${metrics ? `http://127.0.0.1:${metrics.port}/metrics` : 'off'}
   Admin token   ${world.tokens.admin}

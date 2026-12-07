@@ -92,7 +92,7 @@ grace windows of minutes pass instantly. This is real output:
      (held before; broke after it was satisfied)
 ```
 
-Afterwards the UI stays up at `http://127.0.0.1:8080/ui` (the admin token is printed).
+Afterwards the UI stays up at `http://127.0.0.1:8080/ui`. The demo prints a username and password to sign in with.
 
 | Goal                                      | Command                                                                |
 | ----------------------------------------- | ---------------------------------------------------------------------- |
@@ -106,7 +106,7 @@ Afterwards the UI stays up at `http://127.0.0.1:8080/ui` (the admin token is pri
 Then connect a provider with the CLI:
 
 ```sh
-hookwarden token create --name me --role admin
+hookwarden user create --username me --role admin    # UI sign-in; prints a generated password once
 hookwarden endpoint create --slug razorpay-live --provider razorpay --secret-env RZP_WEBHOOK_SECRET
 hookwarden destination add --endpoint razorpay-live --url https://app.example.com/webhooks
 hookwarden flow upload examples/flows/order_fulfillment.yaml --activate
@@ -122,6 +122,14 @@ hookwarden flow upload examples/flows/order_fulfillment.yaml --activate
   <tr>
     <td align="center"><sub><b>Dashboard</b>: reconciliation and delivery health at a glance</sub></td>
     <td align="center"><sub><b>Gaps</b>: webhooks that never arrived, found from the provider's API and recovered</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/login.png" alt="Sign-in page: username and password, or an API token" /></td>
+    <td width="50%"><img src="docs/images/account.png" alt="Account page with change-password form" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Sign in</b>: scrypt-hashed passwords, lockout, rate limit</sub></td>
+    <td align="center"><sub><b>Account</b>: change password; other sessions are signed out</sub></td>
   </tr>
 </table>
 

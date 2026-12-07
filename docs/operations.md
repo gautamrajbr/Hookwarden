@@ -15,7 +15,8 @@ The image runs as non-root on distroless and needs no writable filesystem.
 
 ```sh
 hookwarden migrate
-hookwarden token create --name alice --role admin           # printed once; paste into /ui/login
+hookwarden user create --username alice --role admin       # UI login; prints a generated password once
+hookwarden token create --name ci --role operator           # API/CLI access; printed once
 RZP_SECRET=... hookwarden endpoint create --slug razorpay-live --provider razorpay --secret-env RZP_SECRET
 hookwarden destination add --endpoint razorpay-live --url https://app.example.com/webhooks
 RZP_KEY_SECRET=... hookwarden psp add --name rzp-live --endpoint razorpay-live \
@@ -24,7 +25,7 @@ hookwarden flow upload flows/order_fulfillment.yaml --activate
 SLACK_URL=... hookwarden alerts channel add --name ops --kind slack --url-env SLACK_URL --min-severity warning
 ```
 
-Roles: `viewer` (read), `operator` (replay, retry, acknowledge, propose fixes), `admin` (config,
+Roles (for users and tokens): `viewer` (read), `operator` (replay, retry, acknowledge, propose fixes), `admin` (config,
 tokens, flows, approve fixes), `reporter` (checkpoints only). Every change is written to
 `audit_log`.
 

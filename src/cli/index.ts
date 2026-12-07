@@ -14,6 +14,17 @@ import { createKmsClient } from '../crypto/oci-vault.ts';
 import { createSecretBox, rotateSecrets } from '../crypto/keys.ts';
 import type { SecretBox } from '../crypto/secretbox.ts';
 import { migrate } from '../db/migrate.ts';
+import { generatePassword } from '../auth/passwords.ts';
+import {
+  createUser,
+  listUsers,
+  setPassword,
+  setUserDisabled,
+  setUserRole,
+  unlockUser,
+  userRoles,
+  type UserRole,
+} from '../auth/users.ts';
 import { createPool, type Pool } from '../db/pool.ts';
 import {
   createDestination,
@@ -315,6 +326,107 @@ token
       );
     });
   });
+
+const user = program.command('user').description('manage UI user accounts (username + password)');
+
+/** Password from an env var, or a generated one that is printed once. */
+function passwordFrom(envName: string | undefined): { password: string; generated: boolean } {
+  if (envName) {
+    const v = process.env[envName];
+    if (!v) throw new Error(`environment variable ${envName} is empty`);
+    return { password: v, generated: false };
+  }
+  return { password: generatePassword(), generated: true };
+}
+
+user
+  .command('create')
+  .requiredOption('--username <name>')
+  .addOption(new Option('--role <role>').choices(userRoles).makeOptionMandatory())
+  .option('--password-env <VAR>', 'read the password from this env var (default: generate one)')
+  .action(async (opts: { username: string; role: UserRole; passwordEnv?: string }) => {
+    const { password, generated } = passwordFrom(opts.passwordEnv);
+    await withPool(async (pool) => {
+      const u = await createUser(pool, {
+        username: opts.username,
+        password,
+        role: opts.role,
+        createdBy: 'cli',
+      });
+      await audit(pool, CLI_ACTOR, 'user.create', { type: 'user', id: u.id }, { role: u.role });
+      console.log(`user ${u.username} created (${u.role}).`);
+      if (generated) console.log(`password (shown once, store it safely): ${password}`);
+    });
+  });
+
+user
+  .command('set-password')
+  .requiredOption('--username <name>')
+  .option('--password-env <VAR>', 'read the password from this env var (default: generate one)')
+  .description('set a new password; signs the user out everywhere and clears a lockout')
+  .action(async (opts: { username: string; passwordEnv?: string }) => {
+    const { password, generated } = passwordFrom(opts.passwordEnv);
+    await withPool(async (pool) => {
+      const u = await setPassword(pool, opts.username, password);
+      if (!u) throw new Error(`no user ${opts.username}`);
+      await audit(pool, CLI_ACTOR, 'user.set_password', { type: 'user', id: u.id });
+      console.log(`password for ${u.username} changed; existing sessions are signed out.`);
+      if (generated) console.log(`new password (shown once): ${password}`);
+    });
+  });
+
+user
+  .command('role')
+  .requiredOption('--username <name>')
+  .addOption(new Option('--role <role>').choices(userRoles).makeOptionMandatory())
+  .action(async (opts: { username: string; role: UserRole }) => {
+    await withPool(async (pool) => {
+      if (!(await setUserRole(pool, opts.username, opts.role)))
+        throw new Error(`no user ${opts.username}`);
+      await audit(pool, CLI_ACTOR, 'user.role', { type: 'user', id: opts.username }, opts);
+      console.log(`${opts.username} is now ${opts.role}; existing sessions are signed out.`);
+    });
+  });
+
+for (const [name, disabled] of [
+  ['disable', true],
+  ['enable', false],
+] as const) {
+  user
+    .command(name)
+    .requiredOption('--username <name>')
+    .action(async (opts: { username: string }) => {
+      await withPool(async (pool) => {
+        if (!(await setUserDisabled(pool, opts.username, disabled)))
+          throw new Error(`no user ${opts.username}`);
+        await audit(pool, CLI_ACTOR, `user.${name}`, { type: 'user', id: opts.username });
+        console.log(`${opts.username} ${disabled ? 'disabled and signed out' : 'enabled'}.`);
+      });
+    });
+}
+
+user
+  .command('unlock')
+  .requiredOption('--username <name>')
+  .description('clear a lockout after too many failed logins')
+  .action(async (opts: { username: string }) => {
+    await withPool(async (pool) => {
+      if (!(await unlockUser(pool, opts.username))) throw new Error(`no user ${opts.username}`);
+      await audit(pool, CLI_ACTOR, 'user.unlock', { type: 'user', id: opts.username });
+      console.log(`${opts.username} unlocked.`);
+    });
+  });
+
+user.command('list').action(async () => {
+  await withPool(async (pool) => {
+    for (const u of await listUsers(pool)) {
+      const state = u.disabledAt ? 'disabled' : u.lockedUntil ? 'locked' : 'active';
+      console.log(
+        `${u.username}\t${u.role}\t${state}\tlast login: ${u.lastLoginAt?.toISOString() ?? 'never'}`,
+      );
+    }
+  });
+});
 
 const events = program.command('events').description('inspect captured events');
 

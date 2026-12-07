@@ -3,7 +3,9 @@ import { readFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { alertsTask, reconcileAlerts, type AlertDeps } from '../src/alerts/reconcile.ts';
 import { buildServer, type App } from '../src/api/server.ts';
+import { generatePassword } from '../src/auth/passwords.ts';
 import { createToken } from '../src/auth/tokens.ts';
+import { createUser } from '../src/auth/users.ts';
 import { LocalKeyProvider, SecretBox } from '../src/crypto/secretbox.ts';
 import { createPool, type Pool } from '../src/db/pool.ts';
 import { DeliveryWorker } from '../src/delivery/worker.ts';
@@ -85,6 +87,8 @@ export class World {
   readonly alerts: AlertDeps;
   readonly sweep: SweepDeps;
   readonly tokens = {} as Record<Role, string>;
+  /** UI login for the sandbox (`admin` user, random password per run). */
+  readonly login = { username: 'admin', password: generatePassword() };
   /** Hooks into the ingest transaction; only active with `faultInjection: true`. */
   readonly faults: PersistFaults;
   readonly ids = { endpointId: '', destinationId: '', connectionId: '', flowId: '' };
@@ -259,6 +263,12 @@ export class World {
       });
       this.tokens[role] = token;
     }
+    await createUser(this.pool, {
+      username: this.login.username,
+      password: this.login.password,
+      role: 'admin',
+      createdBy: 'sandbox',
+    });
     this.store.connect({
       tplUrl: this.tpl.url,
       hookwardenUrl: this.url,

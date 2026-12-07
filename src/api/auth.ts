@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { createHmac, randomBytes } from 'node:crypto';
 import { verifyToken } from '../auth/tokens.ts';
+import { getActiveUser, type User } from '../auth/users.ts';
 import { safeEqual } from '../crypto/hmac.ts';
 import type { Queryable } from '../db/pool.ts';
 import type { Actor } from '../ops/audit.ts';
@@ -40,16 +41,23 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return out;
 }
 
-/** Signed, expiring session value: `<tokenId>.<expUnix>.<hmac>`. Holds no secret itself. */
+/**
+ * Signed, expiring session value: `<subject>.<expUnix>.<hmac>`. Holds no secret itself.
+ * The subject is an API token id, or `u:<userId>:<sessionVersion>` for a password login
+ * (bumping the version, e.g. on password change, invalidates every session of that user).
+ */
 export function signSession(
   secret: Buffer,
-  tokenId: string,
+  subject: string,
   nowSec = Math.floor(Date.now() / 1000),
 ): string {
   const exp = nowSec + SESSION_TTL_SEC;
-  const mac = createHmac('sha256', secret).update(`${tokenId}.${exp}`).digest('base64url');
-  return `${tokenId}.${exp}.${mac}`;
+  const mac = createHmac('sha256', secret).update(`${subject}.${exp}`).digest('base64url');
+  return `${subject}.${exp}.${mac}`;
 }
+
+export const userSessionSubject = (u: Pick<User, 'id' | 'sessionVersion'>): string =>
+  `u:${u.id}:${u.sessionVersion}`;
 
 export function verifySession(
   secret: Buffer,
@@ -94,6 +102,14 @@ export async function authenticate(
   if (!session) return null;
   const tokenId = verifySession(ctx.sessionSecret, session);
   if (!tokenId) return null;
+  const um = /^u:([0-9a-f-]{36}):(\d{1,9})$/.exec(tokenId);
+  if (um) {
+    const u = await getActiveUser(ctx.db, um[1] ?? '', Number(um[2]));
+    return u
+      ? { name: u.username, role: u.role, ip: req.ip, via: 'session', tokenId: `user:${u.id}` }
+      : null;
+  }
+  if (!/^[0-9a-f-]{36}$/.test(tokenId)) return null;
   const { rows } = await ctx.db.query<{ id: string; name: string; role: Role }>(
     `select id, name, role from api_tokens
      where id = $1 and revoked_at is null and (expires_at is null or expires_at > now())`,

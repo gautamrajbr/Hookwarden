@@ -156,7 +156,8 @@ ok(`watched invariant broke: ${money?.stepKey ?? '?'} — ${money?.detail ?? ''}
 console.log(`
 ${bold('Explore the results')}
   UI           ${w.url}/ui   (instances, evidence timelines, violations, gaps, alerts)
-  Admin token  ${w.tokens.admin}
+  Sign in      username ${w.login.username}  password ${w.login.password}
+  API token    ${w.tokens.admin}   (for the API, or "Sign in with an API token")
 
 The simulated clock is frozen now; Ctrl+C to exit (data is discarded).
 `);

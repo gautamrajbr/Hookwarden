@@ -391,7 +391,7 @@ describe('UI', () => {
       headers: { cookie: c0, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({ _csrf: csrf, token: 'hw_wrong' }).toString(),
     });
-    expect(res.headers.location).toBe('/ui/login?e=1');
+    expect(res.headers.location).toBe('/ui/login?mode=token&e=token');
   });
 
   it('logs in with a token, renders pages, and escapes attacker-controlled event content (XSS)', async () => {

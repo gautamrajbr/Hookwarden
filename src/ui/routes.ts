@@ -1,6 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { readFileSync } from 'node:fs';
+import rateLimit from '@fastify/rate-limit';
+import { PASSWORD_MAX, PASSWORD_MIN, passwordProblem } from '../auth/passwords.ts';
 import { verifyToken } from '../auth/tokens.ts';
+import { changeOwnPassword, UserError, verifyLogin } from '../auth/users.ts';
 import type { Pool } from '../db/pool.ts';
 import { listEndpoints, updateEndpoint } from '../endpoints/repo.ts';
 import { audit, listAudit, type Actor } from '../ops/audit.ts';
@@ -36,6 +39,7 @@ import {
   SESSION_COOKIE,
   SESSION_TTL_SEC,
   signSession,
+  userSessionSubject,
   type Role,
 } from '../api/auth.ts';
 import { html, raw, timeAgo, type Safe } from './html.ts';
@@ -52,6 +56,8 @@ export interface UiDeps {
   remediation?: RemediationPolicy;
   /** Clock for relative times ("5m ago"); the sandbox passes its simulated clock. */
   now?: () => number;
+  /** Per-IP limit for POST /ui/login (default 20 per minute). */
+  loginRateLimitPerMin?: number;
 }
 
 const CSS = readFileSync(new URL('./static/app.css', import.meta.url), 'utf8');
@@ -174,9 +180,32 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
     );
 
     // ── Login / logout ──
+    const startSession = (reply: FastifyReply, subject: string): void => {
+      reply.header('set-cookie', [
+        cookie(SESSION_COOKIE, signSession(d.sessionSecret, subject), {
+          secure: d.secureCookies,
+          maxAge: SESSION_TTL_SEC,
+          httpOnly: true,
+        }),
+        // fresh CSRF token per session (no fixation across logins)
+        cookie(CSRF_COOKIE, newCsrfToken(), {
+          secure: d.secureCookies,
+          maxAge: SESSION_TTL_SEC,
+          httpOnly: true,
+        }),
+      ]);
+    };
+
     ui.get('/ui/login', (req, reply) => {
       const csrf = csrfFor(req, reply);
-      const err = (req.query as { e?: string }).e;
+      const q = req.query as { e?: string; mode?: string };
+      const tokenMode = q.mode === 'token';
+      const error =
+        q.e === 'token'
+          ? 'Invalid, expired or revoked token.'
+          : q.e
+            ? 'Wrong username or password, or the account is temporarily locked.'
+            : '';
       return reply.type('text/html').send(
         page(
           'Sign in',
@@ -189,45 +218,101 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
                 <span class="muted">Production invariants as code</span>
               </div>
             </div>
-            <p>
-              Paste an API token. Create one with
-              <code>hookwarden token create --name you --role admin</code>.
+            ${error ? html`<div class="flash err" role="alert">${error}</div>` : ''}
+            ${
+              tokenMode
+                ? html`<form method="post" action="/ui/login">
+                      <input type="hidden" name="_csrf" value="${csrf}" />
+                      <label
+                        >API token<input
+                          type="password"
+                          name="token"
+                          autocomplete="off"
+                          spellcheck="false"
+                          required
+                          autofocus
+                      /></label>
+                      <button class="primary" type="submit">Sign in with token</button>
+                    </form>
+                    <div class="alt"><a href="/ui/login">Use username and password</a></div>`
+                : html`<form method="post" action="/ui/login">
+                      <input type="hidden" name="_csrf" value="${csrf}" />
+                      <label
+                        >Username<input
+                          name="username"
+                          autocomplete="username"
+                          autocapitalize="none"
+                          spellcheck="false"
+                          maxlength="64"
+                          required
+                          autofocus
+                      /></label>
+                      <label
+                        >Password<input
+                          type="password"
+                          name="password"
+                          autocomplete="current-password"
+                          maxlength="256"
+                          required
+                      /></label>
+                      <button class="primary" type="submit">Sign in</button>
+                    </form>
+                    <div class="alt">
+                      <a href="/ui/login?mode=token">Sign in with an API token</a>
+                    </div>`
+            }
+            <p class="fine">
+              Passwords are stored only as salted scrypt hashes. Sessions are signed, HttpOnly,
+              SameSite=Strict cookies that expire after 8 hours. Five wrong passwords lock the
+              account for 15 minutes.
             </p>
-            ${err ? html`<div class="flash err">Invalid or revoked token.</div>` : ''}
-            <form method="post" action="/ui/login">
-              <input type="hidden" name="_csrf" value="${csrf}" />
-              <label
-                >API token<input type="password" name="token" autocomplete="off" required
-              /></label>
-              <button class="primary" type="submit">Sign in</button>
-            </form>
           </div>`,
         ).value,
       );
     });
 
-    ui.post('/ui/login', async (req, reply) => {
-      checkCsrf(req);
-      const token = ((req.body ?? {}) as Record<string, string>).token ?? '';
-      const t = await verifyToken(d.pool, token.trim());
-      if (!t) return reply.redirect('/ui/login?e=1');
-      await audit(d.pool, { name: t.name, role: t.role, ip: req.ip }, 'ui.login', {
-        type: 'token',
-        id: t.id,
+    // Per-IP limit on login attempts (on top of the per-account lockout).
+    void ui.register(async (limited) => {
+      await limited.register(rateLimit, {
+        max: d.loginRateLimitPerMin ?? 20,
+        timeWindow: '1 minute',
       });
-      reply.header('set-cookie', [
-        cookie(SESSION_COOKIE, signSession(d.sessionSecret, t.id), {
-          secure: d.secureCookies,
-          maxAge: SESSION_TTL_SEC,
-          httpOnly: true,
-        }),
-        cookie(CSRF_COOKIE, newCsrfToken(), {
-          secure: d.secureCookies,
-          maxAge: SESSION_TTL_SEC,
-          httpOnly: true,
-        }),
-      ]);
-      return reply.redirect('/ui');
+      limited.post('/ui/login', async (req, reply) => {
+        checkCsrf(req);
+        const body = (req.body ?? {}) as Record<string, string | undefined>;
+        if (body.token !== undefined) {
+          const t = await verifyToken(d.pool, body.token.trim());
+          if (!t) return reply.redirect('/ui/login?mode=token&e=token');
+          await audit(d.pool, { name: t.name, role: t.role, ip: req.ip }, 'ui.login', {
+            type: 'token',
+            id: t.id,
+          });
+          startSession(reply, t.id);
+          return reply.redirect('/ui');
+        }
+        const username = (body.username ?? '').trim().slice(0, 64);
+        const r = await verifyLogin(d.pool, username, body.password ?? '');
+        if (!r.ok) {
+          req.log.warn({ username, reason: r.reason }, 'ui login failed');
+          await audit(
+            d.pool,
+            { name: 'anonymous', role: 'viewer', ip: req.ip },
+            'ui.login_failed',
+            { type: 'user' },
+            { username, reason: r.reason },
+          );
+          return reply.redirect('/ui/login?e=1');
+        }
+        await audit(
+          d.pool,
+          { name: r.user.username, role: r.user.role, ip: req.ip },
+          'ui.login',
+          { type: 'user', id: r.user.id },
+          { method: 'password' },
+        );
+        startSession(reply, userSessionSubject(r.user));
+        return reply.redirect('/ui');
+      });
     });
 
     ui.post(
@@ -239,6 +324,115 @@ export function registerUi(app: FastifyInstance, d: UiDeps): void {
         ]);
         await reply.redirect('/ui/login');
         return undefined;
+      }),
+    );
+
+    // ── Account ──
+    const ACCOUNT_ERRORS: Record<string, string> = {
+      wrong: 'Your current password is wrong.',
+      mismatch: 'The new passwords do not match.',
+      weak: `The new password must be ${PASSWORD_MIN}–${PASSWORD_MAX} characters.`,
+      same: 'The new password must differ from the current one.',
+    };
+    ui.get(
+      '/ui/account',
+      guard('viewer', async (req, _reply, actor, csrf) => {
+        const q = req.query as { e?: string; ok?: string };
+        const isUser = actor.tokenId.startsWith('user:');
+        return page(
+          'Account',
+          { actor, csrf, nav: 'account' },
+          html`<h1>Account</h1>
+            ${q.ok ? html`<div class="flash">Password changed. Your other sessions were signed out.</div>` : ''}
+            ${q.e ? html`<div class="flash err" role="alert">${ACCOUNT_ERRORS[q.e] ?? 'Could not change the password.'}</div>` : ''}
+            <div class="grid2">
+              <div class="card">
+                <h2 class="first">Signed in as</h2>
+                <dl>
+                  <dt>Name</dt>
+                  <dd>${actor.name}</dd>
+                  <dt>Role</dt>
+                  <dd>${pill(actor.role)}</dd>
+                  <dt>Method</dt>
+                  <dd>${isUser ? 'Username and password' : 'API token'}</dd>
+                </dl>
+              </div>
+              <div class="card">
+                <h2 class="first">Change password</h2>
+                ${
+                  isUser
+                    ? html`<form method="post" action="/ui/account/password" class="stack">
+                        <input type="hidden" name="_csrf" value="${csrf}" />
+                        <input
+                          type="text"
+                          name="username"
+                          value="${actor.name}"
+                          autocomplete="username"
+                          hidden
+                        />
+                        <label
+                          >Current password<input
+                            type="password"
+                            name="current"
+                            autocomplete="current-password"
+                            required
+                        /></label>
+                        <label
+                          >New password<input
+                            type="password"
+                            name="next"
+                            autocomplete="new-password"
+                            minlength="${PASSWORD_MIN}"
+                            maxlength="${PASSWORD_MAX}"
+                            required
+                        /></label>
+                        <label
+                          >Repeat new password<input
+                            type="password"
+                            name="confirm"
+                            autocomplete="new-password"
+                            minlength="${PASSWORD_MIN}"
+                            maxlength="${PASSWORD_MAX}"
+                            required
+                        /></label>
+                        <div><button class="primary" type="submit">Change password</button></div>
+                      </form>`
+                    : html`<p class="muted">
+                        You signed in with an API token. Passwords belong to user accounts: an admin
+                        creates one with
+                        <code>hookwarden user create --username you --role operator</code>.
+                      </p>`
+                }
+              </div>
+            </div>`,
+        );
+      }),
+    );
+
+    ui.post(
+      '/ui/account/password',
+      guard('viewer', async (req, reply, actor) => {
+        if (!actor.tokenId.startsWith('user:'))
+          throw new OpsError(400, 'bad_request', 'token sessions have no password');
+        const userId = actor.tokenId.slice('user:'.length);
+        const b = (req.body ?? {}) as Record<string, string | undefined>;
+        const next = b.next ?? '';
+        const fail = async (code: string): Promise<undefined> => {
+          await reply.redirect(`/ui/account?e=${code}`);
+          return undefined;
+        };
+        if (next !== (b.confirm ?? '')) return fail('mismatch');
+        if (passwordProblem(next)) return fail('weak');
+        try {
+          const u = await changeOwnPassword(d.pool, userId, b.current ?? '', next);
+          await audit(d.pool, actor, 'user.password_change', { type: 'user', id: u.id });
+          startSession(reply, userSessionSubject(u));
+          await reply.redirect('/ui/account?ok=1');
+          return undefined;
+        } catch (err) {
+          if (!(err instanceof UserError)) throw err;
+          return fail(err.message.includes('differ') ? 'same' : 'wrong');
+        }
       }),
     );
 
@@ -1422,7 +1616,9 @@ function page(
             </nav>
             <div class="me">
               <span class="avatar">${ctx.actor.name.slice(0, 2)}</span>
-              <span class="who"><b>${ctx.actor.name}</b><span>${ctx.actor.role}</span></span>
+              <a class="who" href="/ui/account" title="Account"
+                ><b>${ctx.actor.name}</b><span>${ctx.actor.role}</span></a
+              >
               <form method="post" action="/ui/logout">
                 <input type="hidden" name="_csrf" value="${ctx.csrf}" /><button
                   type="submit"
