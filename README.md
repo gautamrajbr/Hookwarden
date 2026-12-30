@@ -1,10 +1,7 @@
 <div align="center">
 
 <h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg" />
-    <img src="docs/images/banner-light.svg" width="100%" alt="Hookwarden: checks that every order and payment really went through" />
-  </picture>
+  <img src="docs/images/banner.svg" width="100%" alt="Hookwarden finds the orders and payments that quietly went wrong" />
 </h1>
 
 **Production invariants as code.**
@@ -69,12 +66,7 @@ The demo runs the whole world on your machine (embedded Postgres, no Docker): Ho
 payment provider, a mock shop and a flaky mock fulfilment partner. It uses a simulated clock, so
 grace windows of minutes pass instantly.
 
-<p>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/demo-dark.svg" />
-  <img src="docs/images/demo-light.svg" width="100%" alt="Real output of npm run demo: webhooks survive an outage, five missing webhooks are found and recovered, a crashed order is fixed after approval, and an outside refund is noticed" />
-</picture>
-</p>
+<img src="docs/images/demo.svg" width="100%" alt="Real output of npm run demo: webhooks survive an outage, five missing webhooks are found and recovered, a crashed order is fixed after approval, and an outside refund is noticed" />
 
 <details>
 <summary><b>Full demo output as text</b></summary>
