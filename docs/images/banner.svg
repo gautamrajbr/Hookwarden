@@ -3,7 +3,7 @@
 .up{transform-box:fill-box;transform-origin:0 100%;animation:up .75s cubic-bezier(.2,.9,.2,1) both}
 @keyframes hop{0%,91%,100%{transform:none}94%{transform:translateY(-14px)}97%{transform:translateY(3px)}}
 .hop{animation:hop 7s ease-in-out infinite}
-@keyframes type{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+@keyframes type{from{clip-path:inset(-10% 100% -10% 0)}92%,to{clip-path:inset(-10% -6% -10% 0)}}
 .type{animation:type .6s steps(12) both}
 @keyframes slap{0%{transform:scale(1.7);opacity:0}60%{transform:scale(.96);opacity:1}100%{transform:none}}
 .slap{transform-box:fill-box;transform-origin:center;animation:slap .35s ease-in both}
