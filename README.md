@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/images/logo.svg" width="84" height="84" alt="Hookwarden logo" />
-
-# Hookwarden
+<h1>
+  <img src="docs/images/banner.svg" width="100%" alt="Hookwarden finds the orders and payments that quietly went wrong" />
+</h1>
 
 **Production invariants as code.**
 
@@ -64,7 +64,12 @@ npm run demo
 
 The demo runs the whole world on your machine (embedded Postgres, no Docker): Hookwarden, a mock
 payment provider, a mock shop and a flaky mock fulfilment partner. It uses a simulated clock, so
-grace windows of minutes pass instantly. This is real output:
+grace windows of minutes pass instantly.
+
+<img src="docs/images/demo.svg" width="100%" alt="Real output of npm run demo: webhooks survive an outage, five missing webhooks are found and recovered, a crashed order is fixed after approval, and an outside refund is noticed" />
+
+<details>
+<summary><b>Full demo output as text</b></summary>
 
 ```
 1. A normal order
@@ -91,6 +96,8 @@ grace windows of minutes pass instantly. This is real output:
    ✓ watched invariant broke: payment_captured — net captured 0, expected 54900 (diff -54900)
      (held before; broke after it was satisfied)
 ```
+
+</details>
 
 Afterwards the UI stays up at `http://127.0.0.1:8080/ui`. The demo prints a username and password to sign in with.
 
